@@ -198,7 +198,13 @@ struct HeldDenial {
     reason: String,
     /// The window's first row, already queued.
     first_report_id: String,
+    /// The first refusal: the 60-minute cap counts from it.
     first_at: i64,
+    /// The first repeat, the follow-up's first time (TT-3900, TT-2250 comment 71985). `None`
+    /// until a repeat arrives, and in a window saved before this field existed: that window's
+    /// follow-up is sent without a first time.
+    #[serde(default)]
+    first_repeat_at: Option<i64>,
     last_at: i64,
     /// Repeats after the first refusal.
     repeats: u64,
@@ -358,6 +364,7 @@ impl State {
                 && h.reason == reason
         }) {
             held.repeats += 1;
+            held.first_repeat_at.get_or_insert(now_ms);
             held.last_at = now_ms;
             self.mark(Change::Deferred);
             return false;
@@ -389,6 +396,7 @@ impl State {
             reason: reason.to_string(),
             first_report_id,
             first_at: now_ms,
+            first_repeat_at: None,
             last_at: now_ms,
             repeats: 0,
         });
@@ -700,7 +708,9 @@ impl State {
         self.push(
             ConnectionEvent {
                 reason: Some(held.reason),
-                first_at: Some(held.first_at),
+                // The repeats' own first time (§B.22 point 3). A window saved before the field
+                // existed does not know it, so it is left out rather than guessed (SIEM spec §9.1a).
+                first_at: held.first_repeat_at,
                 last_at: Some(held.last_at),
                 count: Some(held.repeats),
                 repeat_of: Some(held.first_report_id),
@@ -1267,7 +1277,8 @@ mod tests {
         );
         assert_eq!(
             (follow_up.count, follow_up.first_at, follow_up.last_at),
-            (Some(3), Some(T0), Some(T0 + 2_000))
+            (Some(3), Some(T0 + 1_000), Some(T0 + 2_000)),
+            "the follow-up starts at the first repeat, not the first denial (TT-3900)"
         );
         // A repeat after the window starts a new one, with a first row again.
         assert!(state.denied(
@@ -1291,7 +1302,66 @@ mod tests {
             assert_eq!(state.close_due_denials(now), 0);
         }
         now += 60_000;
+        assert_eq!(
+            now,
+            T0 + DENIAL_MAX_MS,
+            "the cap counts from the first denial"
+        );
         assert_eq!(state.close_due_denials(now), 1);
+        let follow_up = state.queued().last().unwrap();
+        assert_eq!(
+            (follow_up.first_at, follow_up.last_at),
+            (Some(T0 + 60_000), Some(now - 60_000)),
+            "the follow-up carries the repeats' own first and last time (TT-3900)"
+        );
+    }
+
+    #[test]
+    fn a_window_saved_without_its_first_repeat_time_still_closes() {
+        // A held denial written by the previous version has no `first_repeat_at`.
+        let mut state: State = serde_json::from_value(serde_json::json!({
+            "open": [],
+            "queue": [],
+            "held": [{
+                "gateway_id": "gw-1",
+                "device_public_key": "dev-A",
+                "session_digest": null,
+                "reason": "not_entitled",
+                "first_report_id": "r-1",
+                "first_at": T0,
+                "last_at": T0 + 5_000,
+                "repeats": 2
+            }],
+            "lost": null,
+            "frozen_lost": null
+        }))
+        .expect("the old file shape still loads");
+        // The first start after the upgrade closes it, before any new refusal can reach it.
+        state.restart(T0 + 6_000);
+        let follow_up = state.queued().last().unwrap();
+        assert_eq!(
+            (follow_up.count, follow_up.first_at, follow_up.last_at),
+            (Some(2), None, Some(T0 + 5_000)),
+            "the unknown first repeat is left out, not guessed"
+        );
+        let json = serde_json::to_value(follow_up).unwrap();
+        assert!(json.get("first_at").is_none(), "{json}");
+    }
+
+    #[test]
+    fn the_first_repeat_time_survives_a_save_and_reload() {
+        let mut state = State::default();
+        state.denied("gw-1", "dev-A", None, "not_entitled", T0);
+        state.denied("gw-1", "dev-A", None, "not_entitled", T0 + 1_000);
+        state.denied("gw-1", "dev-A", None, "not_entitled", T0 + 2_000);
+        let mut reloaded: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        reloaded.close_due_denials(T0 + 2_000 + DENIAL_QUIET_MS);
+        let follow_up = reloaded.queued().last().unwrap();
+        assert_eq!(
+            (follow_up.count, follow_up.first_at, follow_up.last_at),
+            (Some(2), Some(T0 + 1_000), Some(T0 + 2_000))
+        );
     }
 
     #[test]
@@ -1316,8 +1386,13 @@ mod tests {
             "the oldest window's follow-up row, then the new first row"
         );
         assert_eq!(
-            (added[0].device_public_key.as_str(), added[0].count),
-            ("dev-0", Some(1))
+            (
+                added[0].device_public_key.as_str(),
+                added[0].count,
+                added[0].first_at
+            ),
+            ("dev-0", Some(1), Some(T0 + 4_000)),
+            "an early close also carries the repeat's own time"
         );
         assert_eq!(added[1].device_public_key, "dev-new");
     }
