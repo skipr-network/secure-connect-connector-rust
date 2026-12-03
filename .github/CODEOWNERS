@@ -1,0 +1,15 @@
+# Code owners of the Connector: Lama (main), Tasneem (secondary).
+# Map: skipr-network/skipr-context, INDEX.md, "Component responsibilities".
+# Owned paths change how the code is built, packaged, configured or released.
+# Every other path needs the usual review by the pair partner.
+
+# Build and dependencies
+/Cargo.toml                    @lamadarawsheh @TasneemZh
+/Cargo.lock                    @lamadarawsheh @TasneemZh
+
+# Installers: packaging is run by the build workflow, scripts/install.sh by the customer
+/packaging/                    @lamadarawsheh @TasneemZh
+/scripts/                      @lamadarawsheh @TasneemZh
+
+# Pipelines and this file: the architects
+/.github/                      @popovoleksandr @konykoleksandr
