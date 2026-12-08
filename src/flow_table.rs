@@ -59,7 +59,7 @@ const PENDING_PACKET_TTL: Duration = Duration::from_secs(2);
 /// admission finishes; the admission then sees the flow was already released and does not record
 /// it. Comfortably above Gatekeeper's own admission-result timeout (10s by default), after which
 /// no late admission can still be in flight.
-const RELEASED_FLOW_MEMORY: Duration = Duration::from_secs(30);
+pub(crate) const RELEASED_FLOW_MEMORY: Duration = Duration::from_secs(30);
 
 /// TT-3449 review: how long a flow ended by a rule change is remembered after its last packet, so the
 /// packets its user's side keeps sending are dropped quietly instead of each one being buffered and

@@ -78,6 +78,9 @@ enum Recorded {
     Admitted,
     AdmittedWithoutDialledIdentity,
     AlreadyReleased,
+    /// TT-3893: past `ADMISSION_DEADLINE` by the time the table was locked: a release handled while it
+    /// waited may already have left the released-flow memory, so it is refused and not recorded.
+    PastDeadline,
     /// TT-3770: a heartbeat accepted a snapshot without this flow's session between its lease check
     /// and here - that heartbeat's reconcile has already run, so admitting it now would outlive it.
     SessionEnded,
@@ -156,6 +159,10 @@ enum AdmissionOutcome {
         rules: Vec<PortRule>,
         /// TT-3770: the digest of the session token the signed data carried, if any.
         session_digest: Option<String>,
+        /// TT-3893: the latest moment the flow may still be recorded - `ADMISSION_DEADLINE` after it
+        /// arrived. Checked again under the flow-table lock, so an admission delayed after it took its
+        /// slot back (an audit write, say) is never recorded past the released-flow memory.
+        admit_by: std::time::Instant,
     },
     Refused(&'static str),
     /// TT-3770 (spec §B.9 point 1), DNS only: no decision - the session's digest did not turn up
@@ -270,12 +277,41 @@ impl AdmissionSlot {
         self.permit = None;
     }
 
-    async fn reacquire(&mut self) {
-        if self.permit.is_none() {
-            self.permit = self.semaphore.clone().acquire_owned().await.ok();
+    /// Takes a slot back unless `deadline` passes first; false when no slot came free in time.
+    async fn reacquire_until(&mut self, deadline: tokio::time::Instant) -> bool {
+        if self.permit.is_some() {
+            return true;
+        }
+        match tokio::time::timeout_at(deadline, self.semaphore.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                self.permit = Some(permit);
+                true
+            }
+            _ => false,
         }
     }
 }
+
+/// TT-3893: the latest an admission may take its slot back, counted from its arrival. Above
+/// Gatekeeper's own admission-result timeout (10 s by default), and below `RELEASED_FLOW_MEMORY`,
+/// so a release handled while the admission waited is still remembered when the admission would
+/// record the flow - a later one would record a flow already released, and the address's next
+/// owner (whose allow the release's confirmation unblocks) would send under it.
+pub(crate) const ADMISSION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const _: () =
+    assert!(ADMISSION_DEADLINE.as_secs() < crate::flow_table::RELEASED_FLOW_MEMORY.as_secs());
+
+/// `ADMISSION_DEADLINE`, which a test may shorten for its own thread.
+fn admission_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(deadline) = tests::ADMISSION_DEADLINE_OVERRIDE.with(std::cell::Cell::get) {
+        return deadline;
+    }
+    ADMISSION_DEADLINE
+}
+
+/// The reason logged for an admission dropped at `ADMISSION_DEADLINE`.
+const REASON_NO_SLOT_IN_TIME: &str = "no_admission_slot_in_time";
 
 /// The fixed wire reason (TT-1732 contract) for a lease-binding refusal: a missing token is an
 /// authentication failure; a session whose lease is not live is an expired entitlement.
@@ -429,11 +465,18 @@ async fn authenticate_and_decide(
         slot,
     )
     .await;
-    // An undecided DNS check posts nothing, so it needs no slot back.
+    // An undecided DNS check posts nothing, so it needs no slot back. An admission that cannot get one
+    // back by its deadline is not decided: nothing is recorded, and a flow is refused (fail closed).
     if !matches!(lease, LeaseOutcome::Undecided(_))
         && let Some(slot) = slot.as_mut()
+        && !slot
+            .reacquire_until(tokio::time::Instant::from_std(
+                arrived + admission_deadline(),
+            ))
+            .await
     {
-        slot.reacquire().await;
+        tracing::warn!(%gateway_id, "admission dropped: no admission slot came free before its deadline");
+        return AdmissionOutcome::Undecided(REASON_NO_SLOT_IN_TIME);
     }
     match lease {
         LeaseOutcome::Admit => {
@@ -443,6 +486,7 @@ async fn authenticate_and_decide(
                 user_id,
                 rules,
                 session_digest,
+                admit_by: arrived + admission_deadline(),
             }
         }
         LeaseOutcome::Refuse(reason) => {
@@ -540,6 +584,7 @@ pub(crate) async fn handle_flow_admission_in_slot(
             user_id,
             rules,
             session_digest,
+            admit_by,
         } => {
             // The real forwarding loops (`main`) only forward traffic for a
             // (node_id, port) pair present here, in both directions
@@ -578,7 +623,9 @@ pub(crate) async fn handle_flow_admission_in_slot(
                 });
                 // TT-3770: under the lock `reconcile_lease_ends` also holds, so the flow is either
                 // inserted before that reconcile (which then ends it) or refused here.
-                let recorded = if table.was_recently_released(&request.flow_id) {
+                let recorded = if std::time::Instant::now() > admit_by {
+                    Recorded::PastDeadline
+                } else if table.was_recently_released(&request.flow_id) {
                     Recorded::AlreadyReleased
                 } else if !policy_store
                     .live_sessions()
@@ -617,9 +664,15 @@ pub(crate) async fn handle_flow_admission_in_slot(
                             .to_string(),
                     ),
                 ),
-                (Recorded::AlreadyReleased | Recorded::SessionEnded, _) => (None, None),
+                (
+                    Recorded::AlreadyReleased | Recorded::SessionEnded | Recorded::PastDeadline,
+                    _,
+                ) => (None, None),
             };
-            if !matches!(recorded, Recorded::AlreadyReleased | Recorded::SessionEnded) {
+            if !matches!(
+                recorded,
+                Recorded::AlreadyReleased | Recorded::SessionEnded | Recorded::PastDeadline
+            ) {
                 // In the background (TT-2514 review): the admission's reply must not wait for a
                 // second disk write - the access decision above is already recorded.
                 let audit_log = audit_log.clone();
@@ -691,6 +744,16 @@ pub(crate) async fn handle_flow_admission_in_slot(
                         reason: Some("expired_entitlement".to_string()),
                     };
                 }
+                Recorded::PastDeadline => {
+                    // Like a flow that got no slot back by its deadline: refused, never recorded, and no
+                    // denial event - the device was entitled, the Connector only ran out of time.
+                    tracing::warn!(flow_id = %request.flow_id, "admission reached the flow table past its deadline - not admitting it");
+                    return FlowAdmissionResponse {
+                        flow_id: request.flow_id,
+                        decision: "refuse".to_string(),
+                        reason: Some("expired_entitlement".to_string()),
+                    };
+                }
                 Recorded::AlreadyReleased => {
                     tracing::warn!(flow_id = %request.flow_id, "flow was released before its admission finished - not admitting it");
                     return FlowAdmissionResponse {
@@ -729,7 +792,8 @@ pub(crate) async fn handle_flow_admission_in_slot(
             decision: "refuse".to_string(),
             reason: Some(reason.to_string()),
         },
-        // Never for a flow (it waits and is then decided); fail closed all the same.
+        // A flow that got no admission slot back by its deadline (or, should it ever happen, any other
+        // undecided flow): refused, never recorded.
         AdmissionOutcome::Undecided(_) => FlowAdmissionResponse {
             flow_id: request.flow_id,
             decision: "refuse".to_string(),
@@ -793,7 +857,7 @@ pub(crate) async fn handle_dns_admission_in_slot(
             })
         }
         AdmissionOutcome::Undecided(reason) => {
-            tracing::info!(hostname = %request.hostname, gateway_id = %request.gateway_id, %reason, "DNS resolution not decided - no live-session snapshot held the session in time");
+            tracing::info!(hostname = %request.hostname, gateway_id = %request.gateway_id, %reason, "DNS resolution not decided - nothing is posted, so the node answers on its own timeout");
             None
         }
     }
@@ -820,6 +884,11 @@ pub(crate) async fn handle_flow_release(audit_log: &AuditLog, request: FlowRelea
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Set by a test to shorten `ADMISSION_DEADLINE` for admissions decided on its thread.
+        pub(super) static ADMISSION_DEADLINE_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
     use super::*;
     use crate::dto::{ConnectorHeartbeatResponse, Entitlement, PolicyBundle, PolicyBundleEndpoint};
 
@@ -909,6 +978,32 @@ mod tests {
             signature: Some(crypto::sign_to_base64(signing_key, message.as_bytes())),
             signed_data: Some(BASE64.encode(message)),
         }
+    }
+
+    /// TT-3893 review: an admission that gave its slot back takes one again only until its deadline; past
+    /// it, no slot is taken and the admission is not decided.
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_is_taken_back_only_until_the_deadline() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let busy = semaphore.clone().acquire_owned().await.unwrap();
+        let own = semaphore.clone().try_acquire_owned();
+        assert!(own.is_err(), "the only slot is taken");
+        let mut slot = AdmissionSlot {
+            semaphore: semaphore.clone(),
+            permit: None,
+        };
+
+        let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
+        assert!(
+            !slot.reacquire_until(deadline).await,
+            "no slot came free before the deadline"
+        );
+        assert!(slot.permit.is_none());
+
+        drop(busy);
+        let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
+        assert!(slot.reacquire_until(deadline).await);
+        assert!(slot.permit.is_some());
     }
 
     #[tokio::test]
@@ -1057,6 +1152,55 @@ mod tests {
         assert_eq!(response.decision, "refuse");
         assert_eq!(response.reason.as_deref(), Some("flow_already_released"));
         assert!(table.lock().unwrap().gateway_for("n-1", 51820).is_none());
+    }
+
+    /// TT-3893 review: an admission that reaches the flow table past its deadline is refused and not
+    /// recorded - no flow, no flow-admitted audit entry, no connection event - since a release handled
+    /// while it waited may already have left the released-flow memory.
+    #[tokio::test]
+    async fn an_admission_past_its_deadline_is_refused_and_not_recorded() {
+        use crate::connection_events::Kind;
+        let device = crypto::generate_keypair();
+        let store = store_with_entitled_device("gw-1", "u-1", &device.public_key_hex);
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.log");
+        let audit_log = AuditLog::new(audit_path.clone());
+        let events = connection_events(dir.path()).await;
+        let table = flow_table();
+        let request = admission_request(
+            "gw-1",
+            &device.signing_key,
+            &device.public_key_hex,
+            "session-nonce-1",
+        );
+
+        ADMISSION_DEADLINE_OVERRIDE.with(|deadline| deadline.set(Some(std::time::Duration::ZERO)));
+        let response = handle_flow_admission_in_slot(
+            &store,
+            &audit_log,
+            &table,
+            request,
+            &mut None,
+            Some(&events),
+        )
+        .await;
+        ADMISSION_DEADLINE_OVERRIDE.with(|deadline| deadline.set(None));
+
+        assert_eq!(response.decision, "refuse");
+        assert_eq!(response.reason.as_deref(), Some("expired_entitlement"));
+        assert!(table.lock().unwrap().gateway_for("n-1", 51820).is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await; // background audit writes
+        let audit = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        assert!(
+            !audit.contains("\"flow_admitted\""),
+            "no flow-admitted entry: {audit}"
+        );
+        assert!(
+            !queued(&events)
+                .iter()
+                .any(|event| matches!(event.kind, Kind::Established | Kind::Denied)),
+            "no connection event"
+        );
     }
 
     /// Only that flow's own release counts - another flow's release does not block this admission.

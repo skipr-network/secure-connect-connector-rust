@@ -83,7 +83,7 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::dto::HeartbeatNode;
 use crate::flow_control::{
@@ -109,6 +109,17 @@ const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 /// Bounds the admission-result POST - a small fixed JSON body with no long-poll wait on Gatekeeper's
 /// side, so this only ever needs to cover plain network latency, not a deliberate server-side hold.
 const RESULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds the TCP connect to Gatekeeper (TT-3893). Without it a connect to an unreachable node waits
+/// for the OS to give up, minutes on Linux, while a result post holds one of the node's admission
+/// slots - long enough to keep a waiting admission past `flow_control::ADMISSION_DEADLINE`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// TT-3893 point 11: sent on every poll, so Gatekeeper knows this Connector confirms each release
+/// (`POST .../release-result`) and re-sends a release until it is confirmed. A Connector without
+/// this header gets each release once and never confirms it.
+const CAPABILITIES_HEADER: &str = "X-Skipr-Connector-Capabilities";
+const CAPABILITIES: &str = "release-confirm";
 
 /// TT-2298: how many flow/DNS admissions one node's poller works on at once. The poll loop hands each
 /// admission to its own task and polls again straight away, instead of finishing one (decision plus
@@ -274,9 +285,18 @@ async fn connect_registered(
         .lock()
         .expect("flow table lock poisoned")
         .record_outbound_control_channel_port(node_id, local_port);
-    socket
-        .connect(SocketAddr::new(IpAddr::V4(gatekeeper_addr), port))
-        .await
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socket.connect(SocketAddr::new(IpAddr::V4(gatekeeper_addr), port)),
+    )
+    .await
+    {
+        Ok(connected) => connected,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("connect to Gatekeeper not completed within {CONNECT_TIMEOUT:?}"),
+        )),
+    }
 }
 
 /// A request body that's either empty (GET) or a small fixed JSON payload (POST) - boxed to one
@@ -344,6 +364,7 @@ async fn run_poller(
     // TT-2298: admissions in flight for this node. Owned by this task, so aborting the poller (the
     // node left the node list) aborts them too - as before, when they ran inline.
     let admission_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMISSIONS_PER_NODE));
+    let confirming = ConfirmationsInFlight::default();
     let mut in_flight: JoinSet<()> = JoinSet::new();
     loop {
         // Reap finished admissions so the set does not grow for the life of the poller.
@@ -367,6 +388,7 @@ async fn run_poller(
             .method("GET")
             .uri(&poll_path)
             .header("Host", &host_header)
+            .header(CAPABILITIES_HEADER, CAPABILITIES)
             .body(
                 Empty::<Bytes>::new()
                     .map_err(|never| match never {})
@@ -392,6 +414,7 @@ async fn run_poller(
                             &state,
                             message,
                             &admission_slots,
+                            &confirming,
                             &mut in_flight,
                         )
                         .await;
@@ -419,7 +442,8 @@ async fn run_poller(
 /// TT-2298: flow and DNS admissions run as their own task (at most
 /// `MAX_CONCURRENT_ADMISSIONS_PER_NODE` at once); everything else - above all a release - is handled
 /// right here, in the order Gatekeeper sent it. A release that overtakes its own still-running
-/// admission is caught by `FlowTable::was_recently_released`.
+/// admission is caught by `FlowTable::was_recently_released`. Only a release's confirmation
+/// (TT-3893 point 11) runs as its own task, in the same slots.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_message(
     node_id: &str,
@@ -429,8 +453,24 @@ async fn dispatch_message(
     state: &ControlPlaneState,
     message: ConnectorPollResponse,
     admission_slots: &Arc<Semaphore>,
+    confirming: &ConfirmationsInFlight,
     in_flight: &mut JoinSet<()>,
 ) {
+    if message.kind == "release" {
+        handle_release(
+            node_id,
+            gatekeeper_addr,
+            gatekeeper_http_port,
+            connector_id,
+            state,
+            message.release,
+            admission_slots,
+            confirming,
+            in_flight,
+        )
+        .await;
+        return;
+    }
     if !matches!(message.kind.as_str(), "admission" | "dns_admission") {
         handle_message(
             node_id,
@@ -503,7 +543,6 @@ async fn handle_message(
             )
             .await
         }
-        "release" => handle_release(state, message.release).await,
         "none" => {}
         other => {
             warn!(kind = %other, %node_id, "unrecognized poll response type - ignoring");
@@ -554,8 +593,6 @@ async fn handle_admission(
         error!(%error, "could not hand a reclaimed packet back for forwarding - the receiving task appears to have exited");
     }
 
-    let result_path = format!("/api/connector/{connector_id}/admission-result");
-    let host_header = format!("{gatekeeper_addr}:{gatekeeper_http_port}");
     let body = match serde_json::to_vec(&response) {
         Ok(body) => body,
         Err(error) => {
@@ -563,39 +600,83 @@ async fn handle_admission(
             return;
         }
     };
-    let stream = match connect_registered(
+    let path = format!("/api/connector/{connector_id}/admission-result");
+    if let Err(failure) = post_to_gatekeeper(
+        node_id,
+        state,
+        gatekeeper_addr,
+        gatekeeper_http_port,
+        &path,
+        body,
+    )
+    .await
+    {
+        error!(%failure, %node_id, %flow_id, "admission result not delivered - it will fail closed on Gatekeeper's own timeout for this flow");
+    }
+}
+
+/// Why a result post to Gatekeeper did not land.
+#[derive(Debug)]
+enum PostFailure {
+    /// The connection could not be opened.
+    Unreachable(std::io::Error),
+    /// The request could not be built - a programming error, not a transport failure.
+    Unbuildable(String),
+    /// Sent, but no answer came back in time, or the exchange broke.
+    Unanswered(anyhow::Error),
+    /// Gatekeeper answered with a status other than success.
+    Refused(StatusCode),
+}
+
+impl std::fmt::Display for PostFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(error) => write!(f, "could not reach Gatekeeper: {error}"),
+            Self::Unbuildable(error) => write!(
+                f,
+                "could not build the request (programming error): {error}"
+            ),
+            Self::Unanswered(error) => write!(f, "no answer from Gatekeeper: {error}"),
+            Self::Refused(status) => write!(f, "Gatekeeper answered {status}"),
+        }
+    }
+}
+
+/// Posts one small JSON `body` to Gatekeeper's `path` over a registered connection, and counts it
+/// delivered only on a success status. The one way an admission result, a DNS admission result and a
+/// release confirmation reach the node.
+async fn post_to_gatekeeper(
+    node_id: &str,
+    state: &ControlPlaneState,
+    gatekeeper_addr: Ipv4Addr,
+    gatekeeper_http_port: u16,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(), PostFailure> {
+    let stream = connect_registered(
         node_id,
         &state.flow_table,
         gatekeeper_addr,
         gatekeeper_http_port,
     )
     .await
-    {
-        Ok(stream) => stream,
-        Err(error) => {
-            error!(%error, %node_id, %flow_id, "could not reach Gatekeeper to post the admission result - it will fail closed on its own timeout for this flow");
-            return;
-        }
-    };
-    let request = match Request::builder()
+    .map_err(PostFailure::Unreachable)?;
+    let request = Request::builder()
         .method("POST")
-        .uri(&result_path)
-        .header("Host", &host_header)
+        .uri(path)
+        .header("Host", format!("{gatekeeper_addr}:{gatekeeper_http_port}"))
         .header("Content-Type", "application/json")
         .header("Content-Length", body.len())
         .body(
             Full::new(Bytes::from(body))
                 .map_err(|never| match never {})
                 .boxed(),
-        ) {
-        Ok(request) => request,
-        Err(error) => {
-            error!(%error, %node_id, %flow_id, "failed to build the admission-result request - this is a programming error, not a transport failure");
-            return;
-        }
-    };
-    if let Err(error) = send_once(stream, request, RESULT_REQUEST_TIMEOUT).await {
-        error!(%error, %node_id, %flow_id, "could not post admission result back to Gatekeeper - it will fail closed on its own timeout for this flow");
+        )
+        .map_err(|error| PostFailure::Unbuildable(error.to_string()))?;
+    match send_once(stream, request, RESULT_REQUEST_TIMEOUT).await {
+        Ok((status, _)) if status.is_success() => Ok(()),
+        Ok((status, _)) => Err(PostFailure::Refused(status)),
+        Err(error) => Err(PostFailure::Unanswered(error)),
     }
 }
 
@@ -630,8 +711,6 @@ async fn handle_dns(
         return;
     };
 
-    let result_path = format!("/api/connector/{connector_id}/admission-result");
-    let host_header = format!("{gatekeeper_addr}:{gatekeeper_http_port}");
     let body = match serde_json::to_vec(&serde_json::json!({
         "correlation_id": correlation_id,
         "decision": response.decision,
@@ -643,53 +722,171 @@ async fn handle_dns(
             return;
         }
     };
-    let stream = match connect_registered(
+    let path = format!("/api/connector/{connector_id}/admission-result");
+    if let Err(failure) = post_to_gatekeeper(
         node_id,
-        &state.flow_table,
+        state,
         gatekeeper_addr,
         gatekeeper_http_port,
+        &path,
+        body,
     )
     .await
     {
-        Ok(stream) => stream,
-        Err(error) => {
-            error!(%error, %node_id, %correlation_id, "could not reach Gatekeeper to post the DNS admission result - it will fail closed on its own timeout");
-            return;
-        }
-    };
-    let http_request = match Request::builder()
-        .method("POST")
-        .uri(&result_path)
-        .header("Host", &host_header)
-        .header("Content-Type", "application/json")
-        .header("Content-Length", body.len())
-        .body(
-            Full::new(Bytes::from(body))
-                .map_err(|never| match never {})
-                .boxed(),
-        ) {
-        Ok(r) => r,
-        Err(error) => {
-            error!(%error, %node_id, %correlation_id, "failed to build the DNS admission-result request - programming error");
-            return;
-        }
-    };
-    if let Err(error) = send_once(stream, http_request, RESULT_REQUEST_TIMEOUT).await {
-        error!(%error, %node_id, %correlation_id, "could not post DNS admission result back to Gatekeeper - it will fail closed on its own timeout");
+        error!(%failure, %node_id, %correlation_id, "DNS admission result not delivered - it will fail closed on Gatekeeper's own timeout");
     }
 }
 
-async fn handle_release(state: &ControlPlaneState, request: Option<FlowReleaseRequest>) {
+/// TT-3893: the flow_ids of one node whose release confirmation is being posted. A release the
+/// Gatekeeper re-sends while its confirmation is still in flight starts no second one.
+#[derive(Clone, Default)]
+struct ConfirmationsInFlight(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl ConfirmationsInFlight {
+    /// Marks `flow_id` in flight; `None` when it already is. The mark is cleared when the guard drops,
+    /// also when the task is aborted with its poller.
+    fn start(&self, flow_id: &str) -> Option<ConfirmationGuard> {
+        let mut ids = self.0.lock().expect("confirmations lock poisoned");
+        ids.insert(flow_id.to_string()).then(|| ConfirmationGuard {
+            ids: self.0.clone(),
+            flow_id: flow_id.to_string(),
+        })
+    }
+}
+
+struct ConfirmationGuard {
+    ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    flow_id: String,
+}
+
+impl Drop for ConfirmationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.remove(&self.flow_id);
+        }
+    }
+}
+
+/// Releases the flow in-line (so releases keep Gatekeeper's order), then confirms it (TT-3893 point
+/// 11) from its own task, which holds one of the node's admission slots while it posts. The slot is
+/// taken only if one is free right now: a confirmation never waits for one, so it never queues ahead
+/// of an admission and the poll loop never waits on a release. A confirmation with no free slot, or
+/// for a flow whose confirmation is still in flight, is not started: a Gatekeeper that waits for it
+/// sends the release again, and releasing again is harmless. The confirmation is sent also for a flow
+/// this Connector no longer knows (`FlowTable::release` of an unknown flow leaves the same end state),
+/// and only after the flow is gone from the table. A failed confirmation is logged and not retried
+/// here. The release is audited once within the released-flow memory, not on every re-sent copy.
+#[allow(clippy::too_many_arguments)]
+async fn handle_release(
+    node_id: &str,
+    gatekeeper_addr: Ipv4Addr,
+    gatekeeper_http_port: u16,
+    connector_id: &str,
+    state: &ControlPlaneState,
+    request: Option<FlowReleaseRequest>,
+    admission_slots: &Arc<Semaphore>,
+    confirming: &ConfirmationsInFlight,
+    in_flight: &mut JoinSet<()>,
+) {
     let Some(request) = request else {
         error!("poll response claimed type=release but carried no release body - ignoring");
         return;
     };
-    state
-        .flow_table
+    let flow_id = request.flow_id.clone();
+    let first_release = {
+        let mut table = state.flow_table.lock().expect("flow table lock poisoned");
+        let first = !table.was_recently_released(&flow_id);
+        table.release(&flow_id);
+        first
+    };
+    if first_release {
+        handle_flow_release(&state.audit_log, request).await;
+    }
+
+    let Some(guard) = confirming.start(&flow_id) else {
+        debug!(%node_id, %flow_id, "release confirmation already in flight - not starting another");
+        return;
+    };
+    let Ok(permit) = admission_slots.clone().try_acquire_owned() else {
+        debug!(%node_id, %flow_id, "no free admission slot for the release confirmation - the Gatekeeper sends the release again");
+        return;
+    };
+    let node_id = node_id.to_string();
+    let connector_id = connector_id.to_string();
+    let state = state.clone();
+    in_flight.spawn(async move {
+        let _guard = guard;
+        let _permit = permit;
+        confirm_release(
+            &node_id,
+            gatekeeper_addr,
+            gatekeeper_http_port,
+            &connector_id,
+            &state,
+            &flow_id,
+        )
+        .await;
+    });
+}
+
+/// TT-3893: nodes whose Gatekeeper answered a release confirmation as an unknown path, i.e. one from
+/// before release confirmation: said once per node at INFO, then per flow at DEBUG.
+static NODES_WITHOUT_RELEASE_CONFIRMATION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Whether `status` is how a Gatekeeper from before release confirmation answers `release-result`:
+/// the path is unknown to it, so it falls to its authenticated API (401) or is not routed at all.
+fn predates_release_confirmation(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    )
+}
+
+async fn confirm_release(
+    node_id: &str,
+    gatekeeper_addr: Ipv4Addr,
+    gatekeeper_http_port: u16,
+    connector_id: &str,
+    state: &ControlPlaneState,
+    flow_id: &str,
+) {
+    let body = match serde_json::to_vec(&serde_json::json!({ "flow_id": flow_id })) {
+        Ok(body) => body,
+        Err(error) => {
+            error!(%error, %node_id, %flow_id, "could not serialize the release confirmation");
+            return;
+        }
+    };
+    let path = format!("/api/connector/{connector_id}/release-result");
+    let outcome = post_to_gatekeeper(
+        node_id,
+        state,
+        gatekeeper_addr,
+        gatekeeper_http_port,
+        &path,
+        body,
+    )
+    .await;
+    let mut older_nodes = NODES_WITHOUT_RELEASE_CONFIRMATION
         .lock()
-        .expect("flow table lock poisoned")
-        .release(&request.flow_id);
-    handle_flow_release(&state.audit_log, request).await;
+        .expect("release confirmation node set poisoned");
+    match outcome {
+        Ok(()) => {
+            older_nodes.remove(node_id);
+        }
+        Err(PostFailure::Refused(status)) if predates_release_confirmation(status) => {
+            if older_nodes.insert(node_id.to_string()) {
+                tracing::info!(%node_id, %status, "this node's Gatekeeper does not take release confirmations - releases to it are not confirmed until it is upgraded");
+            } else {
+                tracing::debug!(%node_id, %flow_id, %status, "release not confirmed - this node's Gatekeeper does not take release confirmations");
+            }
+        }
+        Err(failure) => {
+            error!(%failure, %node_id, %flow_id, "release confirmation not delivered - a Gatekeeper that waits for it sends the release again");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -812,25 +1009,40 @@ mod tests {
         assert_eq!(pollers.connector_id, None);
     }
 
-    /// Records the path of every request, answering each poll with `type=none` so the poller
-    /// simply polls again.
-    async fn spawn_path_recording_gatekeeper() -> (u16, Arc<Mutex<Vec<String>>>) {
+    /// Records the path of every request (and, alongside, its capabilities header), answering
+    /// each poll with `type=none` so the poller simply polls again.
+    async fn spawn_path_recording_gatekeeper() -> (
+        u16,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<Option<String>>>>,
+    ) {
         let paths = Arc::new(Mutex::new(Vec::new()));
+        let capabilities = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let recorder = paths.clone();
+        let (recorder, capability_recorder) = (paths.clone(), capabilities.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                let recorder = recorder.clone();
+                let (recorder, capability_recorder) =
+                    (recorder.clone(), capability_recorder.clone());
                 tokio::spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             TokioIo::new(stream),
                             hyper::service::service_fn(move |req: Request<Incoming>| {
-                                recorder.lock().unwrap().push(req.uri().path().to_string());
+                                // One lock order for both, so the two lists stay index-aligned.
+                                let mut paths = recorder.lock().unwrap();
+                                capability_recorder.lock().unwrap().push(
+                                    req.headers()
+                                        .get(CAPABILITIES_HEADER)
+                                        .and_then(|value| value.to_str().ok())
+                                        .map(str::to_string),
+                                );
+                                paths.push(req.uri().path().to_string());
+                                drop(paths);
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
                                         Response::builder()
@@ -848,7 +1060,7 @@ mod tests {
                 });
             }
         });
-        (port, paths)
+        (port, paths, capabilities)
     }
 
     async fn wait_for_poll_path(paths: &Arc<Mutex<Vec<String>>>, expected: &str) {
@@ -871,7 +1083,7 @@ mod tests {
     #[tokio::test]
     async fn pollers_poll_under_the_heartbeats_connector_id_and_follow_a_change() {
         let (state, _rx) = state();
-        let (port, paths) = spawn_path_recording_gatekeeper().await;
+        let (port, paths, _) = spawn_path_recording_gatekeeper().await;
         let mut pollers = AdmissionPollers::new(port, Ipv4Addr::new(127, 0, 0, 1), state);
 
         pollers.sync("c-1", &[node("n-1", "127.0.0.1")]);
@@ -1245,10 +1457,10 @@ mod tests {
     /// `gatekeeper_http_port` - what makes this module's real network-calling code (not just
     /// `connect_registered`/`send_once` in isolation) exercisable in a test process at all, since
     /// the real `gatekeeper_wg0_address` has no route to it without an actual TUN device.
-    /// `on_admission_result` receives each posted-back `FlowAdmissionResponse` body, for tests that
-    /// need to assert on what was actually sent.
+    /// `on_admission_result` receives the path and body of each posted-back admission or release
+    /// result, for tests that need to assert on what was actually sent.
     async fn spawn_mock_gatekeeper(
-        on_admission_result: impl Fn(serde_json::Value) + Send + Sync + 'static,
+        on_admission_result: impl Fn(&str, serde_json::Value) + Send + Sync + 'static,
     ) -> (Ipv4Addr, u16) {
         let on_admission_result = std::sync::Arc::new(on_admission_result);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1267,12 +1479,15 @@ mod tests {
                             hyper::service::service_fn(move |req: Request<Incoming>| {
                                 let on_admission_result = on_admission_result.clone();
                                 async move {
-                                    if req.uri().path().ends_with("/admission-result") {
+                                    let path = req.uri().path().to_string();
+                                    if path.ends_with("/admission-result")
+                                        || path.ends_with("/release-result")
+                                    {
                                         let body =
                                             req.into_body().collect().await.unwrap().to_bytes();
                                         let parsed: serde_json::Value =
                                             serde_json::from_slice(&body).unwrap();
-                                        on_admission_result(parsed);
+                                        on_admission_result(&path, parsed);
                                     }
                                     Ok::<_, std::convert::Infallible>(
                                         Response::builder()
@@ -1303,7 +1518,7 @@ mod tests {
         let posted = std::sync::Arc::new(Mutex::new(Vec::new()));
         let posted_writer = posted.clone();
         let (gatekeeper_addr, gatekeeper_port) =
-            spawn_mock_gatekeeper(move |body| posted_writer.lock().unwrap().push(body)).await;
+            spawn_mock_gatekeeper(move |_, body| posted_writer.lock().unwrap().push(body)).await;
         // Warms the audit log's lazy first-write path (file creation, tokio's blocking-thread-pool
         // cold start) outside the timed window below - otherwise that one-time cost can occasionally
         // eat enough of PENDING_PACKET_TTL under a large parallel test run to make this flaky for reasons
@@ -1413,7 +1628,7 @@ mod tests {
         let posted = std::sync::Arc::new(Mutex::new(Vec::new()));
         let posted_writer = posted.clone();
         let (gatekeeper_addr, gatekeeper_port) =
-            spawn_mock_gatekeeper(move |body| posted_writer.lock().unwrap().push(body)).await;
+            spawn_mock_gatekeeper(move |_, body| posted_writer.lock().unwrap().push(body)).await;
         state.flow_table.lock().unwrap().buffer_pending_packet(
             "n-1",
             51820,
@@ -1471,15 +1686,8 @@ mod tests {
                 .is_some()
         );
 
-        handle_release(
-            &state,
-            Some(FlowReleaseRequest {
-                flow_id: "flow-1".to_string(),
-                gateway_id: "gw-1".to_string(),
-                port: 51820,
-            }),
-        )
-        .await;
+        let (gatekeeper_addr, gatekeeper_port) = spawn_mock_gatekeeper(|_, _| {}).await;
+        release_and_confirm(&state, gatekeeper_addr, gatekeeper_port, "flow-1").await;
 
         assert!(
             state
@@ -1488,6 +1696,618 @@ mod tests {
                 .unwrap()
                 .gateway_for("n-1", 51820)
                 .is_none()
+        );
+    }
+
+    /// Runs `handle_release` as the poller does and waits for its confirmation task to finish.
+    async fn release_and_confirm(
+        state: &ControlPlaneState,
+        gatekeeper_addr: Ipv4Addr,
+        gatekeeper_port: u16,
+        flow_id: &str,
+    ) {
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMISSIONS_PER_NODE));
+        let mut in_flight = JoinSet::new();
+        handle_release(
+            "n-1",
+            gatekeeper_addr,
+            gatekeeper_port,
+            "c-1",
+            state,
+            Some(release(flow_id)),
+            &slots,
+            &ConfirmationsInFlight::default(),
+            &mut in_flight,
+        )
+        .await;
+        while let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
+    }
+
+    fn release(flow_id: &str) -> FlowReleaseRequest {
+        FlowReleaseRequest {
+            flow_id: flow_id.to_string(),
+            gateway_id: "gw-1".to_string(),
+            port: 51820,
+        }
+    }
+
+    /// TT-3893 point 11: every poll tells Gatekeeper this Connector confirms releases - not just
+    /// the first one, since Gatekeeper takes the capability from the latest poll.
+    #[tokio::test]
+    async fn every_poll_reports_the_release_confirm_capability() {
+        let (state, _rx) = state();
+        let (port, paths, capabilities) = spawn_path_recording_gatekeeper().await;
+        let mut pollers = AdmissionPollers::new(port, Ipv4Addr::new(127, 0, 0, 1), state);
+
+        pollers.sync("c-1", &[node("n-1", "127.0.0.1")]);
+        for _ in 0..100 {
+            if paths.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let seen = capabilities.lock().unwrap().clone();
+        assert!(
+            seen.len() >= 3,
+            "expected several polls, saw {}",
+            seen.len()
+        );
+        assert!(
+            seen.iter()
+                .all(|value| value.as_deref() == Some("release-confirm")),
+            "every poll must carry the capability header, saw {seen:?}"
+        );
+    }
+
+    /// TT-3893 point 11: a release is confirmed exactly once, naming the flow, and only once the
+    /// flow is already gone from the table.
+    #[tokio::test]
+    async fn a_release_is_confirmed_once_after_the_flow_is_gone() {
+        let (state, _rx) = state();
+        state.flow_table.lock().unwrap().admit(
+            "n-1".to_string(),
+            51820,
+            "gw-1".to_string(),
+            "flow-1".to_string(),
+            "dev-key".to_string(),
+            vec![],
+        );
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_writer = posted.clone();
+        let flow_table = state.flow_table.clone();
+        let (gatekeeper_addr, gatekeeper_port) = spawn_mock_gatekeeper(move |path, body| {
+            let still_admitted = flow_table
+                .lock()
+                .unwrap()
+                .gateway_for("n-1", 51820)
+                .is_some();
+            posted_writer
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body, still_admitted));
+        })
+        .await;
+
+        release_and_confirm(&state, gatekeeper_addr, gatekeeper_port, "flow-1").await;
+
+        let posted = posted.lock().unwrap();
+        assert_eq!(posted.len(), 1, "exactly one confirmation, saw {posted:?}");
+        let (path, body, still_admitted) = &posted[0];
+        assert_eq!(path, "/api/connector/c-1/release-result");
+        assert_eq!(body, &serde_json::json!({ "flow_id": "flow-1" }));
+        assert!(
+            !still_admitted,
+            "the confirmation must go out only after the flow left the table"
+        );
+    }
+
+    /// A release for a flow this Connector does not know (already gone) is still confirmed, so
+    /// Gatekeeper stops re-sending it.
+    #[tokio::test]
+    async fn a_release_of_an_unknown_flow_is_still_confirmed() {
+        let (state, _rx) = state();
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_writer = posted.clone();
+        let (gatekeeper_addr, gatekeeper_port) = spawn_mock_gatekeeper(move |path, body| {
+            posted_writer.lock().unwrap().push((path.to_string(), body))
+        })
+        .await;
+
+        release_and_confirm(&state, gatekeeper_addr, gatekeeper_port, "flow-unknown").await;
+
+        assert_eq!(
+            *posted.lock().unwrap(),
+            vec![(
+                "/api/connector/c-1/release-result".to_string(),
+                serde_json::json!({ "flow_id": "flow-unknown" })
+            )]
+        );
+    }
+
+    /// A release received twice (Gatekeeper re-sends an unconfirmed one) is released and confirmed
+    /// again without harm.
+    #[tokio::test]
+    async fn a_repeated_release_is_confirmed_again() {
+        let (state, _rx) = state();
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_writer = posted.clone();
+        let (gatekeeper_addr, gatekeeper_port) =
+            spawn_mock_gatekeeper(move |_, body| posted_writer.lock().unwrap().push(body)).await;
+
+        for _ in 0..2 {
+            release_and_confirm(&state, gatekeeper_addr, gatekeeper_port, "flow-1").await;
+        }
+
+        assert_eq!(posted.lock().unwrap().len(), 2);
+        assert!(
+            state
+                .flow_table
+                .lock()
+                .unwrap()
+                .was_recently_released("flow-1")
+        );
+    }
+
+    /// A confirmation that cannot be delivered (nothing listening) is logged, not a panic, and the
+    /// flow is still released.
+    #[tokio::test]
+    async fn a_release_whose_confirmation_cannot_be_delivered_still_releases_the_flow() {
+        let (state, _rx) = state();
+        state.flow_table.lock().unwrap().admit(
+            "n-1".to_string(),
+            51820,
+            "gw-1".to_string(),
+            "flow-1".to_string(),
+            "dev-key".to_string(),
+            vec![],
+        );
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        release_and_confirm(&state, Ipv4Addr::new(127, 0, 0, 1), closed_port, "flow-1").await;
+
+        assert!(
+            state
+                .flow_table
+                .lock()
+                .unwrap()
+                .gateway_for("n-1", 51820)
+                .is_none()
+        );
+    }
+
+    /// Answers every request with `status` and an empty body.
+    async fn spawn_gatekeeper_answering(status: u16) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                                let _ = req.into_body().collect().await;
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(
+                                            Empty::<Bytes>::new()
+                                                .map_err(|never: std::convert::Infallible| {
+                                                    match never {}
+                                                })
+                                                .boxed(),
+                                        )
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        port
+    }
+
+    /// TT-3893 review: a result post counts as delivered only on a success status, for every kind of
+    /// result, not just the release confirmation.
+    #[tokio::test]
+    async fn a_result_post_is_delivered_only_on_a_success_status() {
+        let (state, _rx) = state();
+        let localhost = Ipv4Addr::new(127, 0, 0, 1);
+
+        let ok = spawn_gatekeeper_answering(204).await;
+        assert!(
+            post_to_gatekeeper(
+                "n-1",
+                &state,
+                localhost,
+                ok,
+                "/api/connector/c-1/admission-result",
+                b"{}".to_vec()
+            )
+            .await
+            .is_ok()
+        );
+
+        let refused = spawn_gatekeeper_answering(500).await;
+        assert!(matches!(
+            post_to_gatekeeper("n-1", &state, localhost, refused, "/api/connector/c-1/admission-result", b"{}".to_vec()).await,
+            Err(PostFailure::Refused(status)) if status == StatusCode::INTERNAL_SERVER_ERROR
+        ));
+
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        assert!(matches!(
+            post_to_gatekeeper(
+                "n-1",
+                &state,
+                localhost,
+                closed_port,
+                "/api/connector/c-1/admission-result",
+                b"{}".to_vec()
+            )
+            .await,
+            Err(PostFailure::Unreachable(_))
+        ));
+    }
+
+    /// TT-3893 review: a Gatekeeper from before release confirmation answers the unknown path with 401
+    /// (or 404/405): the node is noted once, not reported as a failed confirmation on every flow.
+    #[tokio::test]
+    async fn a_gatekeeper_without_release_confirmation_is_noted_once_per_node() {
+        assert!(predates_release_confirmation(StatusCode::UNAUTHORIZED));
+        assert!(predates_release_confirmation(StatusCode::NOT_FOUND));
+        assert!(predates_release_confirmation(
+            StatusCode::METHOD_NOT_ALLOWED
+        ));
+        assert!(!predates_release_confirmation(StatusCode::FORBIDDEN));
+        assert!(!predates_release_confirmation(
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
+
+        let (state, _rx) = state();
+        let older = spawn_gatekeeper_answering(401).await;
+        let localhost = Ipv4Addr::new(127, 0, 0, 1);
+        confirm_release("n-older", localhost, older, "c-1", &state, "flow-1").await;
+        assert!(
+            NODES_WITHOUT_RELEASE_CONFIRMATION
+                .lock()
+                .unwrap()
+                .contains("n-older")
+        );
+
+        let upgraded = spawn_gatekeeper_answering(204).await;
+        confirm_release("n-older", localhost, upgraded, "c-1", &state, "flow-2").await;
+        assert!(
+            !NODES_WITHOUT_RELEASE_CONFIRMATION
+                .lock()
+                .unwrap()
+                .contains("n-older")
+        );
+    }
+
+    /// TT-3893 review: the poll loop never waits for a slot on a release, and a confirmation never queues
+    /// for one. With every slot taken the release still happens at once, no confirmation is started,
+    /// and the slot an admission waits for is not taken by a confirmation; the Gatekeeper's re-sent
+    /// release is confirmed once a slot is free.
+    #[tokio::test]
+    async fn a_release_with_no_free_slot_is_released_at_once_and_confirmed_on_its_re_send() {
+        let (state, _rx) = state();
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_writer = posted.clone();
+        let (gatekeeper_addr, gatekeeper_port) =
+            spawn_mock_gatekeeper(move |_, body| posted_writer.lock().unwrap().push(body)).await;
+        let slots = Arc::new(Semaphore::new(0));
+        let confirming = ConfirmationsInFlight::default();
+        let mut in_flight = JoinSet::new();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_release(
+                "n-1",
+                gatekeeper_addr,
+                gatekeeper_port,
+                "c-1",
+                &state,
+                Some(release("flow-1")),
+                &slots,
+                &confirming,
+                &mut in_flight,
+            ),
+        )
+        .await
+        .expect("handle_release returned without waiting for a slot");
+        assert!(
+            state
+                .flow_table
+                .lock()
+                .unwrap()
+                .was_recently_released("flow-1")
+        );
+        assert!(in_flight.is_empty(), "no confirmation waits for a slot");
+
+        // An admission waiting for the slot gets it the moment it is freed: no confirmation is queued.
+        let admission = tokio::spawn({
+            let slots = slots.clone();
+            async move { slots.acquire_owned().await.unwrap() }
+        });
+        slots.add_permits(1);
+        let admission_permit = tokio::time::timeout(Duration::from_secs(1), admission)
+            .await
+            .expect("the admission got the freed slot")
+            .unwrap();
+        drop(admission_permit);
+
+        handle_release(
+            "n-1",
+            gatekeeper_addr,
+            gatekeeper_port,
+            "c-1",
+            &state,
+            Some(release("flow-1")),
+            &slots,
+            &confirming,
+            &mut in_flight,
+        )
+        .await;
+        while let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(posted.lock().unwrap().len(), 1);
+    }
+
+    /// TT-3893 review: a release the Gatekeeper re-sends while its confirmation is still in flight
+    /// starts no second confirmation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_re_sent_release_whose_confirmation_is_in_flight_posts_once() {
+        let (state, _rx) = state();
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let posted_writer = posted.clone();
+        let (gatekeeper_addr, gatekeeper_port) = spawn_mock_gatekeeper(move |_, body| {
+            // A slow Gatekeeper: the first confirmation is still in flight while the copies arrive.
+            std::thread::sleep(Duration::from_millis(300));
+            posted_writer.lock().unwrap().push(body);
+        })
+        .await;
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMISSIONS_PER_NODE));
+        let confirming = ConfirmationsInFlight::default();
+        let mut in_flight = JoinSet::new();
+
+        for _ in 0..3 {
+            handle_release(
+                "n-1",
+                gatekeeper_addr,
+                gatekeeper_port,
+                "c-1",
+                &state,
+                Some(release("flow-1")),
+                &slots,
+                &confirming,
+                &mut in_flight,
+            )
+            .await;
+        }
+        while let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
+
+        assert_eq!(posted.lock().unwrap().len(), 1);
+        assert_eq!(
+            slots.available_permits(),
+            MAX_CONCURRENT_ADMISSIONS_PER_NODE
+        );
+        // Once it finished, a later copy is confirmed again.
+        handle_release(
+            "n-1",
+            gatekeeper_addr,
+            gatekeeper_port,
+            "c-1",
+            &state,
+            Some(release("flow-1")),
+            &slots,
+            &confirming,
+            &mut in_flight,
+        )
+        .await;
+        while let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(posted.lock().unwrap().len(), 2);
+    }
+
+    /// TT-3893 review: a re-sent release is confirmed again but audited once.
+    #[tokio::test]
+    async fn a_re_sent_release_is_audited_once() {
+        let (mut state, _rx) = state();
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.log");
+        state.audit_log = Arc::new(AuditLog::new(audit_path.clone()));
+        let (gatekeeper_addr, gatekeeper_port) = spawn_mock_gatekeeper(|_, _| {}).await;
+
+        for _ in 0..3 {
+            release_and_confirm(&state, gatekeeper_addr, gatekeeper_port, "flow-1").await;
+        }
+
+        let released = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("\"flow_released\""))
+            .count();
+        assert_eq!(released, 1);
+    }
+
+    /// A refused confirmation does not stop the poller: it keeps polling afterwards and does not
+    /// retry the confirmation on its own (Gatekeeper re-sends the release instead).
+    #[tokio::test]
+    async fn a_refused_confirmation_does_not_stop_the_poller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let confirmations = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (polls_seen, confirmations_seen) = (polls.clone(), confirmations.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (polls, confirmations) = (polls_seen.clone(), confirmations_seen.clone());
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            hyper::service::service_fn(move |req: Request<Incoming>| {
+                                let (polls, confirmations) = (polls.clone(), confirmations.clone());
+                                async move {
+                                    let (status, body) = if req.uri().path().ends_with("/poll") {
+                                        let body = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                            serde_json::json!({
+                                                "type": "release",
+                                                "release": {
+                                                    "flow_id": "flow-1",
+                                                    "gateway_id": "gw-1",
+                                                    "port": 51820
+                                                }
+                                            })
+                                            .to_string()
+                                        } else {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            "{\"type\":\"none\"}".to_string()
+                                        };
+                                        (200, body)
+                                    } else {
+                                        confirmations.fetch_add(1, Ordering::SeqCst);
+                                        (500, "{}".to_string())
+                                    };
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("Content-Type", "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let (state, _rx) = state();
+        let mut pollers = AdmissionPollers::new(port, Ipv4Addr::new(127, 0, 0, 1), state);
+
+        pollers.sync("c-1", &[node("n-1", "127.0.0.1")]);
+        for _ in 0..100 {
+            if polls.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            polls.load(Ordering::SeqCst) >= 4,
+            "the poller must keep polling after a refused confirmation"
+        );
+        assert_eq!(confirmations.load(Ordering::SeqCst), 1);
+    }
+
+    /// A Gatekeeper that never answers a confirmation does not hold up the next poll: the
+    /// confirmation runs in its own task, so the poller keeps polling while it hangs.
+    #[tokio::test]
+    async fn a_hanging_confirmation_does_not_delay_the_next_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let confirmations_started = Arc::new(AtomicUsize::new(0));
+        let confirmations_answered = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counters = (
+            polls.clone(),
+            confirmations_started.clone(),
+            confirmations_answered.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let counters = counters.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            hyper::service::service_fn(move |req: Request<Incoming>| {
+                                let (polls, started, answered) = counters.clone();
+                                async move {
+                                    let body = if req.uri().path().ends_with("/poll") {
+                                        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                            serde_json::json!({
+                                                "type": "release",
+                                                "release": {
+                                                    "flow_id": "flow-1",
+                                                    "gateway_id": "gw-1",
+                                                    "port": 51820
+                                                }
+                                            })
+                                            .to_string()
+                                        } else {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            "{\"type\":\"none\"}".to_string()
+                                        }
+                                    } else {
+                                        started.fetch_add(1, Ordering::SeqCst);
+                                        tokio::time::sleep(Duration::from_secs(60)).await;
+                                        answered.fetch_add(1, Ordering::SeqCst);
+                                        "{}".to_string()
+                                    };
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .header("Content-Type", "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let (state, _rx) = state();
+        let mut pollers = AdmissionPollers::new(port, Ipv4Addr::new(127, 0, 0, 1), state);
+
+        pollers.sync("c-1", &[node("n-1", "127.0.0.1")]);
+        for _ in 0..100 {
+            if confirmations_started.load(Ordering::SeqCst) == 1
+                && polls.load(Ordering::SeqCst) >= 4
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(confirmations_started.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            confirmations_answered.load(Ordering::SeqCst),
+            0,
+            "the confirmation must still be hanging"
+        );
+        assert!(
+            polls.load(Ordering::SeqCst) >= 4,
+            "the poller must keep polling while a confirmation hangs, saw {} polls",
+            polls.load(Ordering::SeqCst)
         );
     }
 
