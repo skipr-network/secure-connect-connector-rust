@@ -59,9 +59,34 @@ pub struct FlowAdmissionRequest {
     pub gateway_address: Option<String>,
     #[serde(default)]
     pub destination_port: Option<u16>,
+    /// TT-4064 (spec §B.8): the flow's original source address as the node's connection tracking
+    /// reports it - the tunnel address SecureConnect assigned to the device for its session. Only
+    /// reported on the flow's connection event, never part of a decision. Read leniently, as the
+    /// dialled identity is: an older node sends none, and an unusable value is left out rather than
+    /// rejecting the admission.
+    #[serde(default)]
+    pub assigned_vpn_ip: Option<serde_json::Value>,
 }
 
 impl FlowAdmissionRequest {
+    /// `assigned_vpn_ip` when it is an IP address, in its canonical form; `None` otherwise.
+    pub fn assigned_vpn_ip(&self) -> Option<String> {
+        match self.assigned_vpn_ip.as_ref()? {
+            serde_json::Value::String(value) => match value.trim().parse::<std::net::IpAddr>() {
+                Ok(address) => Some(address.to_string()),
+                Err(_) => {
+                    tracing::warn!(flow_id = %self.flow_id, "admission carries an assigned_vpn_ip that is not an IP address - leaving it out of the connection event");
+                    None
+                }
+            },
+            serde_json::Value::Null => None,
+            _ => {
+                tracing::warn!(flow_id = %self.flow_id, "admission carries an assigned_vpn_ip that is not a string - leaving it out of the connection event");
+                None
+            }
+        }
+    }
+
     /// The dialled identity, if the admission carries all of it in a usable form; `None` for a node
     /// that predates it (or sent something unusable), whose flow is then handled as before.
     pub fn dialled(&self) -> Option<Dialled> {
@@ -145,6 +170,9 @@ pub struct ControlPlaneState {
     /// TT-2250 (spec §B.22): where admissions record connections and denials. `None` in tests that
     /// do not exercise connection events.
     pub connection_events: Option<Arc<crate::connection_events::ConnectionEvents>>,
+    /// TT-4064 (spec §B.22 point 5): the cached address of a port rule's internal host name, for
+    /// the connection event of a flow it serves. Read only; `main`'s heartbeat refreshes it.
+    pub dns_cache: Arc<crate::dns_cache::DnsCache>,
 }
 
 /// What `authenticate_and_decide` resolves to - shared between flow admission and DNS admission,
@@ -157,6 +185,8 @@ enum AdmissionOutcome {
         /// TT-2250: from the matched entitlement row, never from the caller.
         user_id: String,
         rules: Vec<PortRule>,
+        /// TT-4064: the gateway's hostname in the bundle that admitted it.
+        gateway_hostname: String,
         /// TT-3770: the digest of the session token the signed data carried, if any.
         session_digest: Option<String>,
         /// TT-3893: the latest moment the flow may still be recorded - `ADMISSION_DEADLINE` after it
@@ -430,8 +460,12 @@ async fn authenticate_and_decide(
     // TT-3770: the session the signed data was made for; TT-2250 reports it with a denial too.
     let session_digest = live_sessions::session_digest(&signed_message);
     let decision = decide_access(policy_store, gateway_id, &user_public_key);
-    let (rules, user_id) = match &decision {
-        AccessDecision::Allowed { rules, user_id } => (rules.clone(), user_id.clone()),
+    let (rules, user_id, gateway_hostname) = match &decision {
+        AccessDecision::Allowed {
+            rules,
+            user_id,
+            gateway_hostname,
+        } => (rules.clone(), user_id.clone(), gateway_hostname.clone()),
         AccessDecision::Refused(reason) => {
             let reason = *reason;
             record_access_decision(
@@ -485,6 +519,7 @@ async fn authenticate_and_decide(
                 device_public_key: user_public_key,
                 user_id,
                 rules,
+                gateway_hostname,
                 session_digest,
                 admit_by: arrived + admission_deadline(),
             }
@@ -550,12 +585,15 @@ pub(crate) async fn handle_flow_admission(
         request,
         &mut None,
         None,
+        None,
     )
     .await
 }
 
 /// `handle_flow_admission`, holding the node's admission `slot` (`admission_poller`), which it drops
-/// while it waits for a fresher live-session snapshot (TT-3770).
+/// while it waits for a fresher live-session snapshot (TT-3770). `dns_cache` gives a connection event
+/// the address its rule's internal host name resolved to (TT-4064) - read from the cache, never
+/// looked up here.
 pub(crate) async fn handle_flow_admission_in_slot(
     policy_store: &PolicyStore,
     audit_log: &AuditLog,
@@ -563,8 +601,10 @@ pub(crate) async fn handle_flow_admission_in_slot(
     request: FlowAdmissionRequest,
     slot: &mut Option<AdmissionSlot>,
     events: Option<&crate::connection_events::ConnectionEvents>,
+    dns_cache: Option<&crate::dns_cache::DnsCache>,
 ) -> FlowAdmissionResponse {
     let dialled = request.dialled();
+    let assigned_vpn_ip = request.assigned_vpn_ip();
     let outcome = authenticate_and_decide(
         policy_store,
         audit_log,
@@ -583,6 +623,7 @@ pub(crate) async fn handle_flow_admission_in_slot(
             device_public_key,
             user_id,
             rules,
+            gateway_hostname,
             session_digest,
             admit_by,
         } => {
@@ -604,7 +645,7 @@ pub(crate) async fn handle_flow_admission_in_slot(
             // TT-2514: the rule this flow's packets will be forwarded by, named in the log below.
             let admitted_device_key = device_public_key.clone();
             let admitted_session = session_digest.clone();
-            let (recorded, rule) = {
+            let (recorded, rule, port_open) = {
                 let mut table = flow_table.lock().expect("flow table lock poisoned");
                 // TT-2514 review: a heartbeat may have changed the gateway's rules since they were
                 // read above. Those it applied are taken here, under the lock `update_rules` holds,
@@ -619,7 +660,16 @@ pub(crate) async fn handle_flow_admission_in_slot(
                         Some(dialled.transport),
                         dialled.destination_port,
                     )
-                    .map(ToString::to_string)
+                    .cloned()
+                });
+                // TT-4064: no rule at all opens the dialled port - `port_not_open`, unlike two that
+                // both open it (refused at forwarding, reported as neither).
+                let port_open = dialled.is_none_or(|dialled| {
+                    crate::flow_table::any_rule_opens(
+                        &rules,
+                        dialled.transport,
+                        dialled.destination_port,
+                    )
                 });
                 // TT-3770: under the lock `reconcile_lease_ends` also holds, so the flow is either
                 // inserted before that reconcile (which then ends it) or refused here.
@@ -641,18 +691,22 @@ pub(crate) async fn handle_flow_admission_in_slot(
                         request.flow_id.clone(),
                         device_public_key,
                         rules,
-                        session_digest,
+                        crate::flow_table::FlowSession {
+                            session_digest,
+                            user_id: user_id.clone(),
+                            assigned_vpn_ip: assigned_vpn_ip.clone(),
+                        },
                     );
                     match dialled {
                         Some(_) => Recorded::Admitted,
                         None => Recorded::AdmittedWithoutDialledIdentity,
                     }
                 };
-                (recorded, rule)
+                (recorded, rule, port_open)
             };
             // TT-2519 (spec §B.10): the rule serving the flow goes to the local audit log too.
             let (port_rule, warning) = match (&recorded, rule.clone().flatten()) {
-                (Recorded::Admitted, Some(rule)) => (Some(rule), None),
+                (Recorded::Admitted, Some(rule)) => (Some(rule.to_string()), None),
                 (Recorded::Admitted, None) => (
                     None,
                     Some("no single port rule serves the flow's transport and port".to_string()),
@@ -689,22 +743,65 @@ pub(crate) async fn handle_flow_admission_in_slot(
                     }
                 });
             }
-            // TT-2250 (spec §B.22 point 1): the first flow of a connection entered in the table
-            // establishes it. Memory only (TT-2514): the state's background writer saves it.
-            if let Some(events) = events
-                && matches!(
-                    recorded,
-                    Recorded::Admitted | Recorded::AdmittedWithoutDialledIdentity
-                )
-                && let Some(connection_id) = events.flow_admitted(
-                    &request.gateway_id,
-                    &admitted_device_key,
-                    admitted_session.as_deref(),
-                    &user_id,
-                    &request.node_id,
-                    chrono::Utc::now().timestamp_millis(),
-                )
-            {
+            // TT-2250, TT-4064 (spec §B.22 points 1 and 3): the first flow of a connection - per
+            // port rule, or per gateway for a node that sends no dialled identity - entered in the
+            // table establishes it; a flow whose dialled port no rule opens is a `port_not_open`
+            // denial instead. Memory only (TT-2514): the state's background writer saves it.
+            let established = match events {
+                Some(events)
+                    if matches!(
+                        recorded,
+                        Recorded::Admitted | Recorded::AdmittedWithoutDialledIdentity
+                    ) =>
+                {
+                    let served = rule.clone().flatten();
+                    let internal_ip = served
+                        .as_ref()
+                        .zip(dns_cache)
+                        .and_then(|(rule, cache)| cache.resolve(&rule.internal_host));
+                    let addresses = crate::connection_events::Addresses::of_flow(
+                        &gateway_hostname,
+                        dialled,
+                        served.as_ref(),
+                        internal_ip,
+                        assigned_vpn_ip.clone(),
+                    );
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let rule = served.as_ref().map(crate::connection_events::RuleKey::of);
+                    match (dialled, rule) {
+                        (Some(_), None) if !port_open => {
+                            events.port_not_open(
+                                &request.gateway_id,
+                                &admitted_device_key,
+                                admitted_session.as_deref(),
+                                // No rule serves it, so no internal address is known.
+                                addresses,
+                                now_ms,
+                            );
+                            None
+                        }
+                        // Two rules open it: refused at forwarding, neither established nor denied.
+                        (Some(_), None) => None,
+                        // Served by its rule, or without the dialled identity by none: per gateway.
+                        (_, rule) => events.flow_admitted(
+                            &crate::connection_events::ConnectionFlow {
+                                key: crate::connection_events::ConnectionKey {
+                                    gateway_id: request.gateway_id.clone(),
+                                    device_public_key: admitted_device_key.clone(),
+                                    session_digest: admitted_session.clone(),
+                                    rule,
+                                },
+                                user_id: user_id.clone(),
+                                node_id: request.node_id.clone(),
+                                addresses,
+                            },
+                            now_ms,
+                        ),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(connection_id) = established {
                 let audit_log = audit_log.clone();
                 let event = AuditEvent::ConnectionEstablished {
                     connection_id,
@@ -954,6 +1051,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         }
     }
 
@@ -1101,6 +1199,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         };
 
         let response = handle_flow_admission(&store, &audit_log, &flow_table(), request).await;
@@ -1182,6 +1281,7 @@ mod tests {
             request,
             &mut None,
             Some(&events),
+            None,
         )
         .await;
         ADMISSION_DEADLINE_OVERRIDE.with(|deadline| deadline.set(None));
@@ -1426,6 +1526,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         };
 
         let response = handle_flow_admission(&store, &audit_log, &flow_table(), request).await;
@@ -1692,6 +1793,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         }
     }
 
@@ -2283,6 +2385,7 @@ mod tests {
                     request,
                     &mut slot,
                     None,
+                    None,
                 )
                 .await;
                 (response, semaphore.available_permits())
@@ -2416,6 +2519,7 @@ mod tests {
                 request,
                 &mut None,
                 Some(&events),
+                None,
             )
             .await;
             assert_eq!(response.decision, "admit");
@@ -2477,6 +2581,7 @@ mod tests {
             ),
             &mut None,
             Some(&events),
+            None,
         )
         .await;
         assert_eq!(response.decision, "refuse");
@@ -2528,6 +2633,7 @@ mod tests {
             request,
             &mut None,
             Some(&events),
+            None,
         )
         .await;
 
@@ -2564,10 +2670,345 @@ mod tests {
             request,
             &mut None,
             Some(&events),
+            None,
         )
         .await;
 
         assert_eq!(response.reason.as_deref(), Some("invalid_signature"));
         assert!(queued(&events).is_empty());
+    }
+
+    // --- TT-4064: addresses on connection events, a connection per port rule, port not open ---
+
+    fn store_with_rules(device_public_key: &str, rules: Vec<PortRule>) -> PolicyStore {
+        let store = PolicyStore::new();
+        store
+            .apply(ConnectorHeartbeatResponse {
+                policy_bundles: vec![PolicyBundle {
+                    hostname: "secureconnect.customer-c.internal".to_string(),
+                    endpoints: vec![],
+                    port_rules: Some(rules),
+                    ..apply_response(device_public_key).policy_bundles.remove(0)
+                }],
+                zero_trust_enabled: None,
+                ..apply_response(device_public_key)
+            })
+            .unwrap();
+        store
+    }
+
+    fn tcp(external_port: u16, host: &str, internal_port: u16) -> PortRule {
+        port_rule(
+            crate::dto::RuleTransport::Tcp,
+            external_port,
+            host,
+            internal_port,
+        )
+    }
+
+    fn port_rule(
+        transport: crate::dto::RuleTransport,
+        external_port: u16,
+        host: &str,
+        internal_port: u16,
+    ) -> PortRule {
+        PortRule {
+            transport,
+            external_port,
+            internal_host: host.to_string(),
+            internal_port,
+        }
+    }
+
+    /// The real admission path, with connection events and a DNS cache that knows
+    /// `erp.internal`.
+    struct Admitting {
+        store: PolicyStore,
+        audit_log: AuditLog,
+        table: Mutex<FlowTable>,
+        events: crate::connection_events::ConnectionEvents,
+        dns_cache: crate::dns_cache::DnsCache,
+        device: crypto::KeyPair,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Admitting {
+        async fn new(rules: Vec<PortRule>) -> Self {
+            let device = crypto::generate_keypair();
+            let dir = tempfile::tempdir().unwrap();
+            let dns_cache = crate::dns_cache::DnsCache::new();
+            dns_cache
+                .refresh_with(["erp.internal".to_string()], |_| async {
+                    Ok(vec![std::net::Ipv4Addr::new(172, 30, 72, 250)])
+                })
+                .await;
+            Self {
+                store: store_with_rules(&device.public_key_hex, rules),
+                audit_log: AuditLog::new(dir.path().join("audit.log")),
+                table: flow_table(),
+                events: connection_events(dir.path()).await,
+                dns_cache,
+                device,
+                _dir: dir,
+            }
+        }
+
+        /// Admits flow `port` (its translated port) to `transport`/`destination_port` with the
+        /// node's `assigned_vpn_ip`; `None` for the dialled identity's transport is an older node.
+        async fn admit(
+            &self,
+            port: u16,
+            dialled: Option<(&str, u16)>,
+            assigned_vpn_ip: Option<serde_json::Value>,
+        ) -> FlowAdmissionResponse {
+            let mut request = FlowAdmissionRequest {
+                flow_id: format!("flow-{port}"),
+                port,
+                assigned_vpn_ip,
+                ..admission_request(
+                    "gw-1",
+                    &self.device.signing_key,
+                    &self.device.public_key_hex,
+                    "session-nonce-1",
+                )
+            };
+            if let Some((transport, destination_port)) = dialled {
+                request = with_dialled(request, transport, "10.99.0.3", destination_port);
+            }
+            handle_flow_admission_in_slot(
+                &self.store,
+                &self.audit_log,
+                &self.table,
+                request,
+                &mut None,
+                Some(&self.events),
+                Some(&self.dns_cache),
+            )
+            .await
+        }
+
+        fn queued(&self) -> Vec<crate::connection_events::ConnectionEvent> {
+            queued(&self.events)
+        }
+    }
+
+    fn vpn_ip(ip: &str) -> Option<serde_json::Value> {
+        Some(serde_json::json!(ip))
+    }
+
+    /// TT-4064 acceptance: opening :8080 and then :443 on one gateway in one session gives two
+    /// established reports with their own connection_id and the addresses TT asked for; opening :8080
+    /// again in that session gives none.
+    #[tokio::test]
+    async fn each_port_opened_is_established_once_with_its_addresses() {
+        use crate::connection_events::Kind;
+        let admitting = Admitting::new(vec![
+            tcp(8080, "erp.internal", 8443),
+            tcp(443, "172.30.72.251", 443),
+        ])
+        .await;
+
+        for (port, dialled) in [(40001, 8080), (40002, 443), (40003, 8080)] {
+            let response = admitting
+                .admit(port, Some(("tcp", dialled)), vpn_ip("10.20.14.37"))
+                .await;
+            assert_eq!(response.decision, "admit");
+        }
+
+        let queued = admitting.queued();
+        assert_eq!(
+            queued.len(),
+            2,
+            "one per port, none for :8080 again: {queued:?}"
+        );
+        assert!(queued.iter().all(|e| e.kind == Kind::Established));
+        assert_ne!(queued[0].connection_id, queued[1].connection_id);
+        let on_8080 = serde_json::to_value(&queued[0]).unwrap();
+        assert_eq!(
+            on_8080["gateway_hostname"],
+            "secureconnect.customer-c.internal"
+        );
+        assert_eq!(on_8080["transport"], "TCP");
+        assert_eq!(on_8080["destination_port"], 8080);
+        assert_eq!(on_8080["internal_host"], "erp.internal");
+        assert_eq!(on_8080["internal_port"], 8443);
+        assert_eq!(
+            on_8080["internal_ip"], "172.30.72.250",
+            "from the DNS cache"
+        );
+        assert_eq!(on_8080["assigned_vpn_ip"], "10.20.14.37");
+        let on_443 = serde_json::to_value(&queued[1]).unwrap();
+        assert_eq!(on_443["destination_port"], 443);
+        assert_eq!(on_443["internal_host"], "172.30.72.251");
+        assert!(
+            on_443.get("internal_ip").is_none(),
+            "a host configured as an address has no resolved IP of its own: {on_443}"
+        );
+    }
+
+    /// TT-4064 acceptance: a TCP+UDP rule used over TCP and UDP gives one connection; separate TCP
+    /// and UDP rules on the same port give two.
+    #[tokio::test]
+    async fn a_tcp_and_udp_rule_is_one_connection_and_two_rules_on_one_port_are_two() {
+        use crate::dto::RuleTransport;
+        let one_rule =
+            Admitting::new(vec![port_rule(RuleTransport::TcpUdp, 53, "10.0.0.53", 53)]).await;
+        one_rule.admit(40001, Some(("tcp", 53)), None).await;
+        one_rule.admit(40002, Some(("udp", 53)), None).await;
+        let queued = one_rule.queued();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(
+            queued[0].addresses.transport.as_deref(),
+            Some("TCP"),
+            "the first flow's"
+        );
+
+        let two_rules = Admitting::new(vec![
+            port_rule(RuleTransport::Tcp, 514, "10.0.0.14", 514),
+            port_rule(RuleTransport::Udp, 514, "10.0.0.14", 514),
+        ])
+        .await;
+        two_rules.admit(40001, Some(("tcp", 514)), None).await;
+        two_rules.admit(40002, Some(("udp", 514)), None).await;
+        let transports: Vec<Option<String>> = two_rules
+            .queued()
+            .into_iter()
+            .map(|e| e.addresses.transport)
+            .collect();
+        assert_eq!(
+            transports,
+            vec![Some("TCP".to_string()), Some("UDP".to_string())]
+        );
+    }
+
+    /// TT-4064 acceptance: a flow to a port without a rule gives a port_not_open denial and no
+    /// established report, also while the device has a connection on another port of that gateway;
+    /// repeats within the window give one follow-up. The flow is still admitted, as today.
+    #[tokio::test]
+    async fn a_port_without_a_rule_is_port_not_open_and_never_established() {
+        use crate::connection_events::{Kind, REASON_PORT_NOT_OPEN};
+        let admitting = Admitting::new(vec![tcp(443, "erp.internal", 8443)]).await;
+        admitting
+            .admit(40001, Some(("tcp", 443)), vpn_ip("10.20.14.37"))
+            .await;
+        for port in [40002, 40003, 40004] {
+            let response = admitting
+                .admit(port, Some(("tcp", 8081)), vpn_ip("10.20.14.37"))
+                .await;
+            assert_eq!(response.decision, "admit", "the node is answered as today");
+            assert_eq!(response.reason, None);
+        }
+        assert_eq!(
+            admitting.table.lock().unwrap().flow_count(),
+            4,
+            "still admitted"
+        );
+
+        let queued = admitting.queued();
+        let kinds: Vec<Kind> = queued.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![Kind::Established, Kind::Denied], "{queued:?}");
+        let denial = serde_json::to_value(&queued[1]).unwrap();
+        assert_eq!(denial["reason"], REASON_PORT_NOT_OPEN);
+        assert_eq!(denial["count"], 1);
+        assert_eq!(
+            denial["gateway_hostname"],
+            "secureconnect.customer-c.internal"
+        );
+        assert_eq!(denial["transport"], "TCP");
+        assert_eq!(denial["destination_port"], 8081);
+        assert_eq!(denial["assigned_vpn_ip"], "10.20.14.37");
+        for absent in [
+            "internal_host",
+            "internal_port",
+            "internal_ip",
+            "connection_id",
+            "user_id",
+        ] {
+            assert!(denial.get(absent).is_none(), "{absent}: {denial}");
+        }
+
+        // The two repeats become one follow-up once the window closes.
+        let follow_ups = admitting
+            .events
+            .batch(
+                chrono::Utc::now().timestamp_millis() + crate::connection_events::DENIAL_QUIET_MS,
+            )
+            .events
+            .into_iter()
+            .filter(|e| e.repeat_of.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups[0].count, Some(2));
+        assert_eq!(follow_ups[0].addresses.destination_port, Some(8081));
+    }
+
+    /// TT-4064 acceptance: a flow from a node without the dialled identity, or without
+    /// assigned_vpn_ip, is handled as today, with the missing fields left out; it is never reported
+    /// as port_not_open.
+    #[tokio::test]
+    async fn a_flow_from_an_older_node_is_handled_as_today_with_the_missing_fields_left_out() {
+        use crate::connection_events::Kind;
+        let admitting = Admitting::new(vec![tcp(443, "erp.internal", 8443)]).await;
+        assert_eq!(admitting.admit(40001, None, None).await.decision, "admit");
+        assert_eq!(admitting.admit(40002, None, None).await.decision, "admit");
+
+        let queued = admitting.queued();
+        assert_eq!(
+            queued.len(),
+            1,
+            "one connection per gateway, as before: {queued:?}"
+        );
+        assert_eq!(queued[0].kind, Kind::Established);
+        let json = serde_json::to_value(&queued[0]).unwrap();
+        assert_eq!(
+            json["gateway_hostname"],
+            "secureconnect.customer-c.internal"
+        );
+        for absent in [
+            "transport",
+            "destination_port",
+            "internal_host",
+            "internal_port",
+            "internal_ip",
+            "assigned_vpn_ip",
+        ] {
+            assert!(json.get(absent).is_none(), "{absent}: {json}");
+        }
+    }
+
+    /// An assigned_vpn_ip that is not an IP address, or not a string, is left out; the admission is
+    /// decided as without it, never rejected for it.
+    #[tokio::test]
+    async fn an_unusable_assigned_vpn_ip_is_left_out_and_rejects_nothing() {
+        let admitting = Admitting::new(vec![
+            tcp(443, "erp.internal", 8443),
+            tcp(8443, "erp.internal", 8443),
+        ])
+        .await;
+        let response = admitting
+            .admit(40001, Some(("tcp", 443)), vpn_ip("not-an-address"))
+            .await;
+        assert_eq!(response.decision, "admit");
+        let response = admitting
+            .admit(40002, Some(("tcp", 8443)), Some(serde_json::json!(42)))
+            .await;
+        assert_eq!(response.decision, "admit");
+        assert!(
+            admitting
+                .queued()
+                .iter()
+                .all(|e| e.addresses.assigned_vpn_ip.is_none())
+        );
+
+        let parsed: FlowAdmissionRequest = serde_json::from_str(
+            r#"{"flow_id":"f","gateway_id":"g","node_id":"n","port":40100,"user_public_key":null,"signature":null,"signed_data":null,"assigned_vpn_ip":{"not":"an address"}}"#,
+        )
+        .expect("an odd assigned_vpn_ip does not reject the message");
+        assert_eq!(parsed.assigned_vpn_ip(), None);
+        let parsed: FlowAdmissionRequest = serde_json::from_str(
+            r#"{"flow_id":"f","gateway_id":"g","node_id":"n","port":40100,"user_public_key":null,"signature":null,"signed_data":null,"assigned_vpn_ip":" 10.20.14.37 "}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.assigned_vpn_ip().as_deref(), Some("10.20.14.37"));
     }
 }

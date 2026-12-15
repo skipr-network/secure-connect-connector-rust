@@ -235,6 +235,7 @@ async fn main() -> anyhow::Result<()> {
             flow_table: flow_table.clone(),
             recovered_packet_tx,
             connection_events: Some(connection_events.clone()),
+            dns_cache: dns_cache.clone(),
         },
     );
 
@@ -539,24 +540,17 @@ struct ConnectionEventsTurn<'a> {
 /// TT-2250 (spec §B.22 point 2): what this heartbeat observed ending `connection`, the first that
 /// applies in this order: its gateway left the bundles, its device left the gateway's list, its
 /// session's digest left the accepted snapshot, its node left the node list. With the number of flows
-/// a removal closed.
+/// a removal closed of that connection (TT-4064): the device's flows of its session served by its
+/// port rule, or, for a connection per gateway, its flows without the dialled identity.
 fn observe_connection_end(
     connection: &connection_events::OpenConnection,
     new_bundles: &[PolicyBundle],
-    removal_flows: &std::collections::HashMap<(String, String), usize>,
+    removal_flows: &ConnectionFlows,
     accepted_snapshot: Option<&live_sessions::LiveSessions>,
     dropped_nodes: &std::collections::HashSet<&str>,
 ) -> Option<(connection_events::Observation, usize)> {
     use connection_events::Observation;
-    let flows = || {
-        removal_flows
-            .get(&(
-                connection.gateway_id.clone(),
-                connection.device_public_key.clone(),
-            ))
-            .copied()
-            .unwrap_or(0)
-    };
+    let flows = || removal_flows.get(&connection.key()).copied().unwrap_or(0);
     let Some(bundle) = new_bundles
         .iter()
         .find(|bundle| bundle.gateway_id == connection.gateway_id)
@@ -853,11 +847,10 @@ async fn run_heartbeat(
     }
     // TT-2144: independent of WireGuard tunnel state - see admission_poller's module doc for why.
     admission_pollers.sync(&connector_id, &node_list);
-    let mut removal_flows: std::collections::HashMap<(String, String), usize> =
-        std::collections::HashMap::new();
+    let mut removal_flows = ConnectionFlows::new();
     let mut removal_reports: Vec<gateway_end::GatewayEndReport> = Vec::new();
     if let Some(old_bundles) = old_bundles {
-        let reports = reconcile_dropped_entitlements(
+        let (reports, flows_by_connection) = reconcile_dropped_entitlements_by_connection(
             flow_table,
             &old_bundles,
             &new_bundles,
@@ -865,13 +858,8 @@ async fn run_heartbeat(
         );
         if connection_events.is_some() {
             // TT-2250 (spec §B.22 point 5): the removal ends of the connection events are these
-            // reports now; they are queued below, as connections end.
-            for report in &reports {
-                removal_flows.insert(
-                    (report.gateway_id.clone(), report.device_public_key.clone()),
-                    report.flows_ended,
-                );
-            }
+            // reports now; they are queued below, as connections end, each with its own flows.
+            removal_flows = flows_by_connection;
             removal_reports = reports;
         } else {
             queue_gateway_end_reports(reports, audit_log, gateway_end_queue).await;
@@ -895,10 +883,22 @@ async fn run_heartbeat(
             }
         }
     }
-    for event in reconcile_endpoint_changes(flow_table, &new_bundles) {
+    let (rule_change_events, newly_served) =
+        reconcile_endpoint_changes_serving(flow_table, &new_bundles);
+    for event in rule_change_events {
         if let Err(error) = audit_log.record(event).await {
             error!(%error, "failed to write rule-change flows-ended audit entry");
         }
+    }
+    if let Some(turn) = &connection_events {
+        establish_newly_served(
+            turn.events,
+            &newly_served,
+            &new_bundles,
+            dns_cache,
+            audit_log,
+        )
+        .await;
     }
     if let Some(turn) = &connection_events {
         let snapshot_accepted = matches!(
@@ -1043,13 +1043,31 @@ fn connection_events_within_body_limit(
 /// Returns one gateway-end report per gateway and device whose admitted flow(s) it actually tore
 /// down (TT-2464, spec §B.18) - none for a device that had no admitted flow, since the event must
 /// never be emitted merely because an entitlement changed.
+#[cfg(test)]
 fn reconcile_dropped_entitlements(
     flow_table: &std::sync::Mutex<FlowTable>,
     old_bundles: &[PolicyBundle],
     new_bundles: &[PolicyBundle],
     now_ms: i64,
 ) -> Vec<gateway_end::GatewayEndReport> {
+    reconcile_dropped_entitlements_by_connection(flow_table, old_bundles, new_bundles, now_ms).0
+}
+
+/// TT-4064 (spec §B.22 point 5): how many flows a removal closed, per connection.
+type ConnectionFlows = std::collections::HashMap<connection_events::ConnectionKey, usize>;
+
+/// `reconcile_dropped_entitlements`, also counting the flows it tore down per connection - a
+/// device's flows of one session and one port rule, or without the dialled identity per gateway - so
+/// each connection's removal end carries its own count (TT-4064). A flow no rule served belongs to
+/// no connection: it counts in the device's gateway-end report only.
+fn reconcile_dropped_entitlements_by_connection(
+    flow_table: &std::sync::Mutex<FlowTable>,
+    old_bundles: &[PolicyBundle],
+    new_bundles: &[PolicyBundle],
+    now_ms: i64,
+) -> (Vec<gateway_end::GatewayEndReport>, ConnectionFlows) {
     let mut reports = Vec::new();
+    let mut by_connection = ConnectionFlows::new();
     let mut table = flow_table.lock().expect("flow table lock poisoned");
     for old_bundle in old_bundles {
         let still_entitled: std::collections::HashSet<&str> = new_bundles
@@ -1072,7 +1090,24 @@ fn reconcile_dropped_entitlements(
             if still_entitled.contains(device_public_key) {
                 continue;
             }
-            let evicted = table.evict_gateway_device(&old_bundle.gateway_id, device_public_key);
+            let evicted_flows =
+                table.evict_gateway_device_flows(&old_bundle.gateway_id, device_public_key);
+            for flow in &evicted_flows {
+                let rule = match &flow.served_by {
+                    flow_table::ServedBy::NoDialledIdentity => None,
+                    flow_table::ServedBy::Rule(rule) => Some(rule.clone()),
+                    flow_table::ServedBy::NoRule => continue,
+                };
+                *by_connection
+                    .entry(connection_events::ConnectionKey {
+                        gateway_id: old_bundle.gateway_id.clone(),
+                        device_public_key: device_public_key.to_string(),
+                        session_digest: flow.session_digest.clone(),
+                        rule,
+                    })
+                    .or_default() += 1;
+            }
+            let evicted = evicted_flows.len();
             if evicted > 0 {
                 info!(
                     gateway_id = %old_bundle.gateway_id,
@@ -1091,7 +1126,7 @@ fn reconcile_dropped_entitlements(
             }
         }
     }
-    reports
+    (reports, by_connection)
 }
 
 /// Audits and queues the reports `reconcile_dropped_entitlements` produced (spec §B.10, §B.18).
@@ -1249,10 +1284,20 @@ async fn record_snapshot_update(update: &live_sessions::SnapshotUpdate, audit_lo
     }
 }
 
+#[cfg(test)]
 fn reconcile_endpoint_changes(
     flow_table: &std::sync::Mutex<FlowTable>,
     new_bundles: &[PolicyBundle],
 ) -> Vec<AuditEvent> {
+    reconcile_endpoint_changes_serving(flow_table, new_bundles).0
+}
+
+/// `reconcile_endpoint_changes`, also returning the flows a rule added on this heartbeat starts
+/// serving - `port_not_open` flows whose connection is established now (TT-4064, spec §B.22 point 1).
+fn reconcile_endpoint_changes_serving(
+    flow_table: &std::sync::Mutex<FlowTable>,
+    new_bundles: &[PolicyBundle],
+) -> (Vec<AuditEvent>, Vec<flow_table::NewlyServedFlow>) {
     let mut table = flow_table.lock().expect("flow table lock poisoned");
     table.retain_gateway_rules(|gateway_id| {
         new_bundles
@@ -1260,8 +1305,10 @@ fn reconcile_endpoint_changes(
             .any(|bundle| bundle.gateway_id == gateway_id)
     });
     let mut events = Vec::new();
+    let mut newly_served = Vec::new();
     for bundle in new_bundles {
-        let ended = table.update_rules(&bundle.gateway_id, &bundle.rules());
+        let (ended, served) = table.update_rules_serving(&bundle.gateway_id, &bundle.rules());
+        newly_served.extend(served);
         if ended.is_empty() {
             continue;
         }
@@ -1282,7 +1329,63 @@ fn reconcile_endpoint_changes(
                 .collect(),
         });
     }
-    events
+    (events, newly_served)
+}
+
+/// TT-4064 (spec §B.22 point 1): a `port_not_open` flow that a rule added on this heartbeat now
+/// serves establishes its connection now - the access happens from here on - with the addresses of
+/// that flow under the new rule, the gateway's hostname in this heartbeat's bundle and the internal
+/// host's cached address (left out when the cache holds none yet).
+async fn establish_newly_served(
+    events: &connection_events::ConnectionEvents,
+    newly_served: &[flow_table::NewlyServedFlow],
+    new_bundles: &[PolicyBundle],
+    dns_cache: &dns_cache::DnsCache,
+    audit_log: &AuditLog,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for flow in newly_served {
+        let Some(bundle) = new_bundles.iter().find(|b| b.gateway_id == flow.gateway_id) else {
+            continue;
+        };
+        let addresses = connection_events::Addresses::of_flow(
+            &bundle.hostname,
+            Some(flow.dialled),
+            Some(&flow.rule),
+            dns_cache.resolve(&flow.rule.internal_host),
+            flow.session.assigned_vpn_ip.clone(),
+        );
+        let Some(connection_id) = events.flow_admitted(
+            &connection_events::ConnectionFlow {
+                key: connection_events::ConnectionKey {
+                    gateway_id: flow.gateway_id.clone(),
+                    device_public_key: flow.device_public_key.clone(),
+                    session_digest: flow.session.session_digest.clone(),
+                    rule: Some(connection_events::RuleKey::of(&flow.rule)),
+                },
+                user_id: flow.session.user_id.clone(),
+                node_id: flow.node_id.clone(),
+                addresses,
+            },
+            now_ms,
+        ) else {
+            continue;
+        };
+        info!(
+            gateway_id = %flow.gateway_id,
+            flow_id = %flow.flow_id,
+            rule = %flow.rule,
+            "a port rule added on this heartbeat serves an admitted flow - its connection is established"
+        );
+        let event = AuditEvent::ConnectionEstablished {
+            connection_id,
+            gateway_id: flow.gateway_id.clone(),
+            device_public_key: flow.device_public_key.clone(),
+        };
+        if let Err(error) = audit_log.record(event).await {
+            error!(%error, "failed to write connection-established audit entry");
+        }
+    }
 }
 
 /// Ends the open flows to a gateway's old address when this heartbeat changed it (TT-3699, spec
@@ -1927,6 +2030,7 @@ mod tests {
                 flow_table: Arc::new(std::sync::Mutex::new(FlowTable::new())),
                 recovered_packet_tx: tokio::sync::mpsc::unbounded_channel().0,
                 connection_events: None,
+                dns_cache: Arc::new(dns_cache::DnsCache::new()),
             },
         )
     }
@@ -4158,11 +4262,17 @@ mod tests {
             vec![],
         );
         events.flow_admitted(
-            "gw-1",
-            "dev-A",
-            None,
-            "u-7",
-            "n-1",
+            &connection_events::ConnectionFlow {
+                key: connection_events::ConnectionKey {
+                    gateway_id: "gw-1".to_string(),
+                    device_public_key: "dev-A".to_string(),
+                    session_digest: None,
+                    rule: None,
+                },
+                user_id: "u-7".to_string(),
+                node_id: "n-1".to_string(),
+                addresses: connection_events::Addresses::default(),
+            },
             chrono::Utc::now().timestamp_millis(),
         );
 
@@ -4255,11 +4365,17 @@ mod tests {
             connection_events::ConnectionEvents::load(dir.path().join("connection-events.json"))
                 .await;
         events.flow_admitted(
-            "gw-1",
-            "dev-A",
-            None,
-            "u-7",
-            "n-1",
+            &connection_events::ConnectionFlow {
+                key: connection_events::ConnectionKey {
+                    gateway_id: "gw-1".to_string(),
+                    device_public_key: "dev-A".to_string(),
+                    session_digest: None,
+                    rule: None,
+                },
+                user_id: "u-7".to_string(),
+                node_id: "n-1".to_string(),
+                addresses: connection_events::Addresses::default(),
+            },
             chrono::Utc::now().timestamp_millis(),
         );
         let tunnel_manager = Mutex::new(TunnelManager::new(
@@ -5421,7 +5537,10 @@ mod tests {
                         flow_id.to_string(),
                         "dev-A".to_string(),
                         vec![],
-                        Some(digest.clone()),
+                        flow_table::FlowSession {
+                            session_digest: Some(digest.clone()),
+                            ..flow_table::FlowSession::default()
+                        },
                     );
                 }
             }
@@ -5472,7 +5591,10 @@ mod tests {
                 flow_id.to_string(),
                 "dev-A".to_string(),
                 vec![],
-                digest.map(ToString::to_string),
+                flow_table::FlowSession {
+                    session_digest: digest.map(ToString::to_string),
+                    ..flow_table::FlowSession::default()
+                },
             );
         }
         assert!(reconcile_lease_ends(&flow_table, &sessions).is_empty());
@@ -5760,18 +5882,150 @@ mod tests {
         count: usize,
         key_len: usize,
     ) -> Vec<connection_events::ConnectionEvent> {
+        queued_establishments_with(count, key_len, connection_events::Addresses::default())
+    }
+
+    fn queued_establishments_with(
+        count: usize,
+        key_len: usize,
+        addresses: connection_events::Addresses,
+    ) -> Vec<connection_events::ConnectionEvent> {
         let mut state = connection_events::State::default();
         for i in 0..count {
             state.flow_admitted(
-                "0b0c6f1e-5d1a-4c55-9a39-6f3b2a7d9e10",
-                &format!("{i:05}{}", "k".repeat(key_len)),
-                Some(&live_sessions::token_digest("token")),
-                "6c1b8f7e-2a3d-4e5f-8a9b-0c1d2e3f4a5b",
-                "node-1",
+                &connection_events::ConnectionFlow {
+                    key: connection_events::ConnectionKey {
+                        gateway_id: "0b0c6f1e-5d1a-4c55-9a39-6f3b2a7d9e10".to_string(),
+                        device_public_key: format!("{i:05}{}", "k".repeat(key_len)),
+                        session_digest: Some(live_sessions::token_digest("token")),
+                        rule: None,
+                    },
+                    user_id: "6c1b8f7e-2a3d-4e5f-8a9b-0c1d2e3f4a5b".to_string(),
+                    node_id: "node-1".to_string(),
+                    addresses: addresses.clone(),
+                },
                 1_700_000_000_000,
             );
         }
         state.batch(1_700_000_000_001).events
+    }
+
+    /// The addresses of TT-4064 at their longest (spec §B.22 point 5): two 253-character names,
+    /// a 39-character IPv6 tunnel address, five-digit ports.
+    fn longest_addresses() -> connection_events::Addresses {
+        let name = |label: char| {
+            let mut name = vec![label.to_string().repeat(63); 4].join(".");
+            name.truncate(253);
+            name
+        };
+        connection_events::Addresses {
+            gateway_hostname: Some(name('g')),
+            transport: Some("TCP".to_string()),
+            destination_port: Some(65_535),
+            internal_host: Some(name('i')),
+            internal_port: Some(65_535),
+            internal_ip: Some("255.255.255.255".to_string()),
+            assigned_vpn_ip: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".to_string()),
+        }
+    }
+
+    /// TT-4064 (spec §B.22 point 5): 200 establishments with the addresses at their longest are
+    /// within the spec's estimate, and beside 500 unresolved hosts of 255 characters the heartbeat
+    /// takes only as many as keep the whole request within 240 KiB; the rest stay queued for the
+    /// next heartbeat and none is dropped.
+    #[test]
+    fn the_longest_establishments_beside_the_longest_host_list_stay_within_the_budget() {
+        let events = queued_establishments_with(
+            connection_events::MAX_PER_HEARTBEAT,
+            44,
+            longest_addresses(),
+        );
+        assert_eq!(events.len(), connection_events::MAX_PER_HEARTBEAT);
+        let longest = events
+            .iter()
+            .map(|event| serde_json::to_vec(event).unwrap().len())
+            .max()
+            .unwrap();
+        // About 1,100 bytes (spec §B.22 point 5); an IPv6 tunnel address adds a few.
+        assert!(
+            longest <= 1_150,
+            "an establishment is at most about 1,100 bytes: {longest}"
+        );
+
+        let mut request = heartbeat_request_with_hosts(dto::MAX_UNRESOLVED_ENDPOINT_HOSTS);
+        let fitting = connection_events_within_body_limit(
+            &request,
+            &events,
+            dto::HEARTBEAT_BODY_BUDGET_BYTES,
+        );
+        assert!(fitting > 0 && fitting < events.len(), "{fitting}");
+        request.connection_events = events[..fitting].to_vec();
+        let size = serde_json::to_vec(&request).unwrap().len();
+        assert!(size <= dto::HEARTBEAT_BODY_BUDGET_BYTES, "{size}");
+
+        // Without the host list all 200 go.
+        let mut request = heartbeat_request_with_hosts(0);
+        assert_eq!(
+            connection_events_within_body_limit(
+                &request,
+                &events,
+                dto::HEARTBEAT_BODY_BUDGET_BYTES
+            ),
+            events.len()
+        );
+        request.connection_events = events.clone();
+        assert!(serde_json::to_vec(&request).unwrap().len() <= dto::HEARTBEAT_BODY_BUDGET_BYTES);
+    }
+
+    /// TT-4064: what does not fit waits in the queue, in order, and goes on the next heartbeat - no
+    /// report is dropped or counted as lost for the size.
+    #[test]
+    fn establishments_held_for_the_size_go_on_the_next_heartbeat() {
+        let mut state = connection_events::State::default();
+        for i in 0..connection_events::MAX_PER_HEARTBEAT {
+            state.flow_admitted(
+                &connection_events::ConnectionFlow {
+                    key: connection_events::ConnectionKey {
+                        gateway_id: "gw-1".to_string(),
+                        device_public_key: format!("dev-{i:03}"),
+                        session_digest: Some("d1".to_string()),
+                        rule: None,
+                    },
+                    user_id: "u-1".to_string(),
+                    node_id: "n-1".to_string(),
+                    addresses: longest_addresses(),
+                },
+                1_700_000_000_000,
+            );
+        }
+        let request = heartbeat_request_with_hosts(dto::MAX_UNRESOLVED_ENDPOINT_HOSTS);
+        let mut batch = state.batch(1_700_000_000_001);
+        let fitting = connection_events_within_body_limit(
+            &request,
+            &batch.events,
+            dto::HEARTBEAT_BODY_BUDGET_BYTES,
+        );
+        batch.events.truncate(fitting);
+        let accepted: std::collections::HashMap<String, String> = batch
+            .events
+            .iter()
+            .map(|e| (e.report_id.clone(), "accepted".to_string()))
+            .collect();
+        state.apply_results(&batch, &accepted);
+        assert_eq!(
+            state.queued().len(),
+            connection_events::MAX_PER_HEARTBEAT - fitting
+        );
+        let next = state.batch(1_700_000_000_002);
+        assert_eq!(
+            next.events.len(),
+            connection_events::MAX_PER_HEARTBEAT - fitting
+        );
+        assert_eq!(
+            next.events[0].device_public_key,
+            format!("dev-{fitting:03}")
+        );
+        assert_eq!(state.lost_count(), 0);
     }
 
     /// TT-2250 review (spec §B.22 point 5): with the longest host list, 200 ordinary connection
@@ -5816,7 +6070,20 @@ mod tests {
 
     fn open_connection(node_id: &str, digest: Option<&str>) -> connection_events::OpenConnection {
         let mut state = connection_events::State::default();
-        state.flow_admitted("gw-1", "dev-A", digest, "u-1", node_id, 1);
+        state.flow_admitted(
+            &connection_events::ConnectionFlow {
+                key: connection_events::ConnectionKey {
+                    gateway_id: "gw-1".to_string(),
+                    device_public_key: "dev-A".to_string(),
+                    session_digest: digest.map(str::to_string),
+                    rule: None,
+                },
+                user_id: "u-1".to_string(),
+                node_id: node_id.to_string(),
+                addresses: connection_events::Addresses::default(),
+            },
+            1,
+        );
         state.open_connections()[0].clone()
     }
 
@@ -5897,8 +6164,7 @@ mod tests {
     fn the_first_observation_in_the_specs_order_counts() {
         use connection_events::Observation;
         let connection = open_connection("n-1", Some("d1"));
-        let removals =
-            std::collections::HashMap::from([(("gw-1".to_string(), "dev-A".to_string()), 3)]);
+        let removals = std::collections::HashMap::from([(connection.key(), 3)]);
         let gone = snapshot(&["d2"]);
         let node_gone = std::collections::HashSet::from(["n-1"]);
         let observe = |bundles: &[PolicyBundle]| {
@@ -5919,5 +6185,248 @@ mod tests {
             Some((Observation::SessionEnded, 0)),
             "session and node apply"
         );
+    }
+
+    // --- TT-4064: per-port connections across a heartbeat ---
+
+    fn dialled_to(transport: flow_table::Transport, destination_port: u16) -> Dialled {
+        Dialled {
+            transport,
+            gateway_address: std::net::Ipv4Addr::new(10, 99, 0, 3),
+            destination_port,
+        }
+    }
+
+    fn named_rule(transport: dto::RuleTransport, external_port: u16, host: &str) -> dto::PortRule {
+        dto::PortRule {
+            transport,
+            external_port,
+            internal_host: host.to_string(),
+            internal_port: external_port,
+        }
+    }
+
+    fn admit_in_session(
+        table: &std::sync::Mutex<FlowTable>,
+        port: u16,
+        dialled: Option<Dialled>,
+        rules: Vec<dto::PortRule>,
+        digest: &str,
+    ) {
+        table.lock().unwrap().admit_session_flow(
+            "n-1".to_string(),
+            port,
+            dialled,
+            "gw-1".to_string(),
+            format!("flow-{port}"),
+            "dev-A".to_string(),
+            rules,
+            flow_table::FlowSession {
+                session_digest: Some(digest.to_string()),
+                user_id: "u-1".to_string(),
+                assigned_vpn_ip: Some("10.20.14.37".to_string()),
+            },
+        );
+    }
+
+    /// TT-4064 acceptance: adding the missing rule while a port_not_open flow is still open gives
+    /// its established report, at that heartbeat, with the addresses under the new rule.
+    #[tokio::test]
+    async fn a_rule_added_while_a_port_not_open_flow_is_open_establishes_its_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log = AuditLog::new(dir.path().join("audit.log"));
+        let events =
+            connection_events::ConnectionEvents::load(dir.path().join("connection-events.json"))
+                .await;
+        let dns_cache = dns_cache::DnsCache::new();
+        dns_cache
+            .refresh_with(["syslog.internal".to_string()], |_| async {
+                Ok(vec![std::net::Ipv4Addr::new(172, 30, 72, 9)])
+            })
+            .await;
+        let table = std::sync::Mutex::new(FlowTable::new());
+        let tcp_443 = named_rule(dto::RuleTransport::Tcp, 443, "10.0.0.5");
+        admit_in_session(
+            &table,
+            40001,
+            Some(dialled_to(flow_table::Transport::Tcp, 8081)),
+            vec![tcp_443.clone()],
+            "d1",
+        );
+
+        // A heartbeat that does not open the port changes nothing.
+        let mut gateway = bundle("gw-1", &["dev-A"]);
+        gateway.port_rules = Some(vec![tcp_443.clone()]);
+        let (_, served) =
+            reconcile_endpoint_changes_serving(&table, std::slice::from_ref(&gateway));
+        establish_newly_served(
+            &events,
+            &served,
+            std::slice::from_ref(&gateway),
+            &dns_cache,
+            &audit_log,
+        )
+        .await;
+        assert!(
+            events
+                .batch(chrono::Utc::now().timestamp_millis())
+                .events
+                .is_empty()
+        );
+
+        // The next one adds the rule.
+        gateway.port_rules = Some(vec![
+            tcp_443,
+            named_rule(dto::RuleTransport::Tcp, 8081, "syslog.internal"),
+        ]);
+        let (_, served) =
+            reconcile_endpoint_changes_serving(&table, std::slice::from_ref(&gateway));
+        establish_newly_served(
+            &events,
+            &served,
+            std::slice::from_ref(&gateway),
+            &dns_cache,
+            &audit_log,
+        )
+        .await;
+
+        let queued = events.batch(chrono::Utc::now().timestamp_millis()).events;
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        let established = serde_json::to_value(&queued[0]).unwrap();
+        assert_eq!(established["kind"], "established");
+        assert_eq!(established["user_id"], "u-1");
+        assert_eq!(established["session_digest"], "d1");
+        assert_eq!(established["gateway_hostname"], "crm.internal.example.com");
+        assert_eq!(established["transport"], "TCP");
+        assert_eq!(established["destination_port"], 8081);
+        assert_eq!(established["internal_host"], "syslog.internal");
+        assert_eq!(established["internal_ip"], "172.30.72.9");
+        assert_eq!(established["assigned_vpn_ip"], "10.20.14.37");
+
+        // A later heartbeat with the same rules establishes nothing more.
+        let (_, served) =
+            reconcile_endpoint_changes_serving(&table, std::slice::from_ref(&gateway));
+        assert!(served.is_empty());
+        let log = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        assert_eq!(
+            log.matches("\"connection_established\"").count(),
+            1,
+            "{log}"
+        );
+    }
+
+    /// TT-4064 acceptance: removing the device's access ends each of its connections to that
+    /// gateway with its own ended report, each counting the flows it closed (decision A of the
+    /// story: per connection, not the device's total on every end).
+    #[test]
+    fn a_removal_ends_each_connection_with_the_flows_it_closed() {
+        use connection_events::{
+            Addresses, ConnectionFlow, ConnectionKey, Kind, Observation, RuleKey, State,
+        };
+        let table = std::sync::Mutex::new(FlowTable::new());
+        let rules = vec![
+            named_rule(dto::RuleTransport::Tcp, 8080, "10.0.0.8"),
+            named_rule(dto::RuleTransport::Tcp, 443, "10.0.0.4"),
+        ];
+        let tcp = flow_table::Transport::Tcp;
+        admit_in_session(
+            &table,
+            40001,
+            Some(dialled_to(tcp, 8080)),
+            rules.clone(),
+            "d1",
+        );
+        admit_in_session(
+            &table,
+            40002,
+            Some(dialled_to(tcp, 8080)),
+            rules.clone(),
+            "d1",
+        );
+        admit_in_session(
+            &table,
+            40003,
+            Some(dialled_to(tcp, 443)),
+            rules.clone(),
+            "d1",
+        );
+        admit_in_session(
+            &table,
+            40004,
+            Some(dialled_to(tcp, 9999)),
+            rules.clone(),
+            "d1",
+        );
+
+        let mut state = State::default();
+        for port in [8080, 443, 22] {
+            state.flow_admitted(
+                &ConnectionFlow {
+                    key: ConnectionKey {
+                        gateway_id: "gw-1".to_string(),
+                        device_public_key: "dev-A".to_string(),
+                        session_digest: Some("d1".to_string()),
+                        rule: Some(RuleKey {
+                            transport: "TCP".to_string(),
+                            external_port: port,
+                        }),
+                    },
+                    user_id: "u-1".to_string(),
+                    node_id: "n-1".to_string(),
+                    addresses: Addresses::default(),
+                },
+                1,
+            );
+        }
+
+        let old = vec![bundle("gw-1", &["dev-A"])];
+        let new = vec![bundle("gw-1", &[])];
+        let (reports, by_connection) =
+            reconcile_dropped_entitlements_by_connection(&table, &old, &new, 5);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].flows_ended, 4,
+            "the gateway-end total keeps every flow"
+        );
+
+        let no_drops = std::collections::HashSet::new();
+        state.end_connections(5, |connection| {
+            observe_connection_end(connection, &new, &by_connection, None, &no_drops)
+        });
+        let mut ends: Vec<(u16, Option<Observation>, Option<usize>)> = state
+            .queued()
+            .iter()
+            .filter(|e| e.kind == Kind::Ended)
+            .map(|end| {
+                let port = state_port(&state, end);
+                (port, end.observation, end.flows_ended)
+            })
+            .collect();
+        ends.sort_unstable_by_key(|(port, ..)| *port);
+        assert_eq!(
+            ends,
+            vec![
+                (22, Some(Observation::EntitlementRemoved), Some(0)),
+                (443, Some(Observation::EntitlementRemoved), Some(1)),
+                (8080, Some(Observation::EntitlementRemoved), Some(2)),
+            ],
+            "one end per connection, each with its own flows; the port_not_open flow counts in none"
+        );
+    }
+
+    /// The external port of the connection an end belongs to, from its establishment.
+    fn state_port(
+        state: &connection_events::State,
+        end: &connection_events::ConnectionEvent,
+    ) -> u16 {
+        let established = state
+            .queued()
+            .iter()
+            .position(|e| {
+                e.kind == connection_events::Kind::Established
+                    && e.connection_id == end.connection_id
+            })
+            .unwrap();
+        [8080, 443, 22][established]
     }
 }

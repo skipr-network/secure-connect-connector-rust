@@ -26,6 +26,8 @@ pub enum AccessDecision {
         user_id: String,
         /// The gateway's port rules (TT-2514) - `PolicyBundle::rules`.
         rules: Vec<PortRule>,
+        /// TT-4064: the gateway's hostname in the bundle that admitted it, for its connection event.
+        gateway_hostname: String,
     },
     Refused(RefusalReason),
 }
@@ -169,6 +171,7 @@ fn decide_access_at(
         Some(entitlement) => AccessDecision::Allowed {
             user_id: entitlement.user_id.clone(),
             rules: bundle.rules(),
+            gateway_hostname: bundle.hostname.clone(),
         },
         None => AccessDecision::Refused(RefusalReason::NotEntitled),
     }
@@ -255,7 +258,8 @@ mod tests {
                     external_port: 443,
                     internal_host: "10.0.0.5".to_string(),
                     internal_port: 443,
-                }]
+                }],
+                gateway_hostname: "crm.internal.example.com".to_string(),
             }
         );
     }
@@ -462,7 +466,8 @@ mod tests {
                     external_port: 443,
                     internal_host: "10.0.0.5".to_string(),
                     internal_port: 443,
-                }]
+                }],
+                gateway_hostname: "crm.internal.example.com".to_string(),
             }
         );
         let entry: serde_json::Value = serde_json::from_str(
