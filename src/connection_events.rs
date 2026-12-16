@@ -5,13 +5,15 @@
 //! once on the first refusal of a device, gateway and reason, with one follow-up row for
 //! its repeats when the window closes (TT-2250 comment 71741). DNS lookups,
 //! requests, packets and bytes create nothing, and no periodic message is added: the events ride
-//! the existing heartbeat.
+//! the existing heartbeat. The one exception is `name_not_found` (TT-4065, §B.22 point 9): a
+//! device looked up an undefined name under the Enterprise's own domains, which the node tells
+//! the Connector over the long poll; it is collapsed like a denial, in windows of its own.
 //!
 //! Everything lives in one state file next to the local audit log - the open connections, the
-//! queued reports, the held denials and the lost counter - written whole to a temporary file and
-//! renamed over the old one, so a crash never leaves a connection without its establishment in
-//! the queue or the other way round (§B.22 point 5). A report leaves the queue only on the
-//! Portal's result for it (`accepted` or `rejected`); anything else is sent again.
+//! queued reports, the held denial and name windows and the lost counter - written whole to a
+//! temporary file and renamed over the old one, so a crash never leaves a connection without its
+//! establishment in the queue or the other way round (§B.22 point 5). A report leaves the queue
+//! only on the Portal's result for it (`accepted` or `rejected`); anything else is sent again.
 //!
 //! The pure bookkeeping is in [`State`], which takes the time as an argument so it can be tested
 //! without a clock; [`ConnectionEvents`] wraps it with the lock and the file. Callers change memory
@@ -33,15 +35,22 @@ use crate::gateway_end::new_report_id;
 
 /// How long a report waits for the Portal before it is dropped and counted as lost (§B.22 point 5).
 pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// The most reports the queue holds; over it, denials go first, then the oldest establishment
-/// with its end (§B.22 point 5).
+/// The most reports the queue holds; over it, `name_not_found` reports go first, then denials,
+/// then the oldest establishment with its end (§B.22 points 5 and 9).
 pub const MAX_QUEUED: usize = 10_000;
 /// The most connection events one heartbeat carries (§B.22 point 5): about 84 KB, which with the
 /// unresolved-host list keeps the request under the Agent's 256 KiB heartbeat body limit.
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
-/// A denial's window closes once no repeat has come for this long... (TT-2250 comment 71741)
+/// The most `name_not_found` windows held at once, apart from the denial windows; a new one beyond
+/// that closes the oldest of these early, never a denial window (§B.22 point 9). A device of any
+/// Enterprise can look up names under another's domains, so these must not crowd out denials.
+pub const MAX_HELD_NAMES: usize = 100;
+/// The longest `name` or `domain` a report carries: a DNS name in canonical form (§B.22 point 9).
+pub const MAX_NAME_LEN: usize = 253;
+/// A denial's window closes once no repeat has come for this long... (TT-2250 comment 71741).
+/// `name_not_found` windows use the same timers (§B.22 point 9).
 pub const DENIAL_QUIET_MS: i64 = 10 * 60 * 1000;
 /// ...or this long after its first refusal at the latest (TT-2250 comment 71741).
 pub const DENIAL_MAX_MS: i64 = 60 * 60 * 1000;
@@ -70,6 +79,9 @@ pub enum Kind {
     Established,
     Ended,
     Denied,
+    /// A device looked up an undefined name under the Enterprise's own domains (TT-4065, §B.22
+    /// point 9). It carries no gateway: the name is no gateway.
+    NameNotFound,
 }
 
 /// What the Connector saw end a connection (§B.22 point 2) - never a reason the user sees; the
@@ -109,7 +121,9 @@ impl Observation {
 pub struct ConnectionEvent {
     pub report_id: String,
     pub kind: Kind,
-    pub gateway_id: String,
+    /// Every kind but `name_not_found` (§B.22 point 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
     pub device_public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_digest: Option<String>,
@@ -136,12 +150,19 @@ pub struct ConnectionEvent {
     pub first_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_at: Option<i64>,
-    /// For a denial: 1 on the first row; on the follow-up row, the repeats after the first.
+    /// For a denial or `name_not_found`: 1 on the first row; on the follow-up row, the repeats
+    /// after the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
-    /// On a denial's follow-up row: the `report_id` of the window's first row.
+    /// On a follow-up row: the `report_id` of the window's first row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_of: Option<String>,
+    /// For `name_not_found`: the name looked up, in canonical form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// For `name_not_found`: the own domain the name falls under, in canonical form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 impl ConnectionEvent {
@@ -210,6 +231,24 @@ struct HeldDenial {
     repeats: u64,
 }
 
+/// An open `name_not_found` window (§B.22 point 9): one per device key, name and session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct HeldName {
+    device_public_key: String,
+    session_digest: Option<String>,
+    name: String,
+    /// The own domain of the first lookup; the follow-up reports the same.
+    domain: String,
+    /// The window's first row, already queued.
+    first_report_id: String,
+    first_at: i64,
+    /// The first repeat, the follow-up's first time; `None` until a repeat arrives.
+    first_repeat_at: Option<i64>,
+    last_at: i64,
+    /// Repeats after the first lookup.
+    repeats: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LostCounter {
     count: u64,
@@ -248,11 +287,18 @@ pub struct State {
     open: Vec<OpenConnection>,
     queue: Vec<ConnectionEvent>,
     held: Vec<HeldDenial>,
+    /// The open `name_not_found` windows (§B.22 point 9); absent in a file from before TT-4171.
+    #[serde(default)]
+    held_names: Vec<HeldName>,
     lost: Option<LostCounter>,
     frozen_lost: Option<LostReport>,
     /// Drops not yet written to the local audit log (`connection_events_dropped`).
     #[serde(default)]
     unlogged_drops: u64,
+    /// Ids of queued `name_not_found` reports not yet written to the local audit log
+    /// (`name_not_found_reported`, §B.22 point 9).
+    #[serde(default)]
+    unlogged_name_reports: Vec<String>,
     /// The strongest change since the wrapper last asked; never saved. Every mutator sets it, so
     /// the file is written only when something changed (TT-2250 review).
     #[serde(skip)]
@@ -353,7 +399,7 @@ impl State {
             h.gateway_id == gateway_id
                 && h.device_public_key == device_public_key
                 && h.reason == reason
-        }) && window_due(&self.held[index], now_ms)
+        }) && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
         {
             let held = self.held.remove(index);
             self.close_window(held, now_ms);
@@ -403,16 +449,93 @@ impl State {
         true
     }
 
-    /// Closes every denial window that is due, queuing a follow-up row for those with repeats.
-    /// Returns how many windows closed.
-    pub fn close_due_denials(&mut self, now_ms: i64) -> usize {
+    /// A verified `name_not_found` note (§B.22 point 9), collapsed like a denial: the first lookup
+    /// of a device key, name and session queues its row at once and opens a window; a repeat
+    /// within the window only counts. Returns true when a row was queued, false for a repeat.
+    pub fn name_not_found(
+        &mut self,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        name: &str,
+        domain: &str,
+        now_ms: i64,
+    ) -> bool {
+        let same = |h: &HeldName| {
+            h.device_public_key == device_public_key
+                && h.name == name
+                && h.session_digest.as_deref() == session_digest
+        };
+        if let Some(index) = self.held_names.iter().position(same)
+            && window_due(
+                self.held_names[index].first_at,
+                self.held_names[index].last_at,
+                now_ms,
+            )
+        {
+            let held = self.held_names.remove(index);
+            self.close_name_window(held, now_ms);
+        }
+        if let Some(held) = self.held_names.iter_mut().find(|h| same(h)) {
+            held.repeats += 1;
+            held.first_repeat_at.get_or_insert(now_ms);
+            held.last_at = now_ms;
+            self.mark(Change::Deferred);
+            return false;
+        }
+        // A limit of their own: closes the oldest name window, never a denial window.
+        if self.held_names.len() >= MAX_HELD_NAMES {
+            let oldest = self
+                .held_names
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, held)| held.first_at)
+                .map(|(index, _)| index)
+                .expect("the name window list is full, so not empty");
+            let held = self.held_names.remove(oldest);
+            self.close_name_window(held, now_ms);
+        }
+        let first = ConnectionEvent {
+            name: Some(name.to_string()),
+            domain: Some(domain.to_string()),
+            first_at: Some(now_ms),
+            last_at: Some(now_ms),
+            count: Some(1),
+            ..report(Kind::NameNotFound, None, device_public_key, session_digest)
+        };
+        let first_report_id = first.report_id.clone();
+        self.push_name_report(first, now_ms);
+        self.held_names.push(HeldName {
+            device_public_key: device_public_key.to_string(),
+            session_digest: session_digest.map(str::to_string),
+            name: name.to_string(),
+            domain: domain.to_string(),
+            first_report_id,
+            first_at: now_ms,
+            first_repeat_at: None,
+            last_at: now_ms,
+            repeats: 0,
+        });
+        true
+    }
+
+    /// Closes every denial and `name_not_found` window that is due, queuing a follow-up row for
+    /// those with repeats. Returns how many windows closed.
+    pub fn close_due_windows(&mut self, now_ms: i64) -> usize {
         let (due, kept): (Vec<HeldDenial>, Vec<HeldDenial>) = std::mem::take(&mut self.held)
             .into_iter()
-            .partition(|held| window_due(held, now_ms));
+            .partition(|held| window_due(held.first_at, held.last_at, now_ms));
         self.held = kept;
-        let closed = due.len();
+        let (due_names, kept_names): (Vec<HeldName>, Vec<HeldName>) =
+            std::mem::take(&mut self.held_names)
+                .into_iter()
+                .partition(|held| window_due(held.first_at, held.last_at, now_ms));
+        self.held_names = kept_names;
+        let closed = due.len() + due_names.len();
         for held in due {
             self.close_window(held, now_ms);
+        }
+        for held in due_names {
+            self.close_name_window(held, now_ms);
         }
         closed
     }
@@ -507,11 +630,14 @@ impl State {
     }
 
     /// At start: every connection still open ends as `connector_restart` at the start time, and
-    /// every held denial closes (§B.22 points 2 and 3).
+    /// every held denial and `name_not_found` window closes (§B.22 points 2, 3 and 9).
     pub fn restart(&mut self, now_ms: i64) -> Vec<EndedConnection> {
         let ended = self.end_connections(now_ms, |_| Some((Observation::ConnectorRestart, 0)));
         for held in std::mem::take(&mut self.held) {
             self.close_window(held, now_ms);
+        }
+        for held in std::mem::take(&mut self.held_names) {
+            self.close_name_window(held, now_ms);
         }
         ended
     }
@@ -597,8 +723,8 @@ impl State {
             {
                 continue;
             }
-            // A denial's follow-up goes only after its first denial was answered, or in the same
-            // batch right after it, so the Portal can link the two.
+            // A follow-up (denial or `name_not_found`) goes only after its first row was answered,
+            // or in the same batch right after it, so the Portal can link the two.
             if let Some(first) = event.repeat_of.as_deref()
                 && let Some(first_index) = self.queue.iter().position(|e| e.report_id == first)
                 && !taken.contains(&first_index)
@@ -725,6 +851,42 @@ impl State {
         );
     }
 
+    /// A closed `name_not_found` window with repeats gets its follow-up row (§B.22 point 9).
+    fn close_name_window(&mut self, held: HeldName, now_ms: i64) {
+        self.mark(Change::Prompt);
+        if held.repeats == 0 {
+            return;
+        }
+        self.push_name_report(
+            ConnectionEvent {
+                name: Some(held.name),
+                domain: Some(held.domain),
+                first_at: held.first_repeat_at,
+                last_at: Some(held.last_at),
+                count: Some(held.repeats),
+                repeat_of: Some(held.first_report_id),
+                ..report(
+                    Kind::NameNotFound,
+                    None,
+                    &held.device_public_key,
+                    held.session_digest.as_deref(),
+                )
+            },
+            now_ms,
+        );
+    }
+
+    /// Queues a `name_not_found` row and, when it stayed in the queue, notes it for the local
+    /// audit log. A full queue drops these first, oldest first, so a new row is dropped itself only
+    /// when it is the only one: it was then never reported.
+    fn push_name_report(&mut self, event: ConnectionEvent, now_ms: i64) {
+        let report_id = event.report_id.clone();
+        self.push(event, now_ms);
+        if self.queue.last().is_some_and(|e| e.report_id == report_id) {
+            self.unlogged_name_reports.push(report_id);
+        }
+    }
+
     /// Queues what an ended connection reports, returning the report's id.
     fn queue_end(
         &mut self,
@@ -804,8 +966,14 @@ impl State {
         }
     }
 
-    /// Over the limit: the oldest denial first, then the oldest establishment with its end.
+    /// Over the limit: the oldest `name_not_found` report first, then the oldest denial, then the
+    /// oldest establishment with its end (§B.22 points 5 and 9).
     fn drop_one_for_room(&mut self, now_ms: i64) {
+        if let Some(index) = self.queue.iter().position(|e| e.kind == Kind::NameNotFound) {
+            self.queue.remove(index);
+            self.count_lost(1, now_ms);
+            return;
+        }
         if let Some(index) = self.queue.iter().position(|e| e.kind == Kind::Denied) {
             self.queue.remove(index);
             self.count_lost(1, now_ms);
@@ -868,22 +1036,43 @@ impl State {
         }
         drops
     }
+
+    /// The `name_not_found` reports not yet written to the local audit log, now taken.
+    fn take_unlogged_name_reports(&mut self) -> Vec<String> {
+        let ids = std::mem::take(&mut self.unlogged_name_reports);
+        if !ids.is_empty() {
+            self.mark(Change::Prompt);
+        }
+        ids
+    }
 }
 
-fn window_due(held: &HeldDenial, now_ms: i64) -> bool {
-    now_ms - held.last_at >= DENIAL_QUIET_MS || now_ms - held.first_at >= DENIAL_MAX_MS
+/// Whether a window (denial or `name_not_found`) is due to close: no repeat for the quiet period,
+/// or the maximum period since its first row.
+fn window_due(first_at: i64, last_at: i64, now_ms: i64) -> bool {
+    now_ms - last_at >= DENIAL_QUIET_MS || now_ms - first_at >= DENIAL_MAX_MS
 }
 
+/// A report about a gateway (every kind but `name_not_found`).
 fn event(
     kind: Kind,
     gateway_id: &str,
     device_public_key: &str,
     session_digest: Option<&str>,
 ) -> ConnectionEvent {
+    report(kind, Some(gateway_id), device_public_key, session_digest)
+}
+
+fn report(
+    kind: Kind,
+    gateway_id: Option<&str>,
+    device_public_key: &str,
+    session_digest: Option<&str>,
+) -> ConnectionEvent {
     ConnectionEvent {
         report_id: new_report_id(),
         kind,
-        gateway_id: gateway_id.to_string(),
+        gateway_id: gateway_id.map(str::to_string),
         device_public_key: device_public_key.to_string(),
         session_digest: session_digest.map(str::to_string),
         connection_id: None,
@@ -897,6 +1086,8 @@ fn event(
         last_at: None,
         count: None,
         repeat_of: None,
+        name: None,
+        domain: None,
     }
 }
 
@@ -1003,6 +1194,21 @@ impl ConnectionEvents {
         });
     }
 
+    /// See [`State::name_not_found`]. Memory only: the writer saves a first row at once and a
+    /// repeat within [`REPEAT_FLUSH`], as for a denial.
+    pub fn name_not_found(
+        &self,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        name: &str,
+        domain: &str,
+        now_ms: i64,
+    ) -> bool {
+        self.update(|state| {
+            state.name_not_found(device_public_key, session_digest, name, domain, now_ms)
+        })
+    }
+
     /// See [`State::notice_only_end`].
     pub fn notice_only_end(
         &self,
@@ -1034,10 +1240,10 @@ impl ConnectionEvents {
         self.update(|state| state.end_connections(at_ms, observe))
     }
 
-    /// Closes due denials, then returns what the next heartbeat sends.
+    /// Closes due windows, then returns what the next heartbeat sends.
     pub fn batch(&self, now_ms: i64) -> Batch {
         self.update(|state| {
-            state.close_due_denials(now_ms);
+            state.close_due_windows(now_ms);
             state.batch(now_ms)
         })
     }
@@ -1045,6 +1251,11 @@ impl ConnectionEvents {
     /// The drops since the last call, for the local audit log.
     pub fn take_unlogged_drops(&self) -> u64 {
         self.update(State::take_unlogged_drops)
+    }
+
+    /// The `name_not_found` reports queued since the last call, for the local audit log.
+    pub fn take_unlogged_name_reports(&self) -> Vec<String> {
+        self.update(State::take_unlogged_name_reports)
     }
 
     /// See [`State::apply_results`].
@@ -1266,8 +1477,8 @@ mod tests {
             "another session is the same window"
         );
         assert_eq!(state.queued().len(), 2);
-        assert_eq!(state.close_due_denials(T0 + DENIAL_QUIET_MS - 1), 0);
-        assert_eq!(state.close_due_denials(T0 + 2_000 + DENIAL_QUIET_MS), 2);
+        assert_eq!(state.close_due_windows(T0 + DENIAL_QUIET_MS - 1), 0);
+        assert_eq!(state.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS), 2);
         // Only the window with repeats gets a follow-up row.
         assert_eq!(state.queued().len(), 3);
         let follow_up = state.queued().last().unwrap();
@@ -1299,7 +1510,7 @@ mod tests {
         while now + 60_000 < T0 + DENIAL_MAX_MS {
             now += 60_000;
             state.denied("gw-1", "dev-A", None, "not_entitled", now);
-            assert_eq!(state.close_due_denials(now), 0);
+            assert_eq!(state.close_due_windows(now), 0);
         }
         now += 60_000;
         assert_eq!(
@@ -1307,7 +1518,7 @@ mod tests {
             T0 + DENIAL_MAX_MS,
             "the cap counts from the first denial"
         );
-        assert_eq!(state.close_due_denials(now), 1);
+        assert_eq!(state.close_due_windows(now), 1);
         let follow_up = state.queued().last().unwrap();
         assert_eq!(
             (follow_up.first_at, follow_up.last_at),
@@ -1356,7 +1567,7 @@ mod tests {
         state.denied("gw-1", "dev-A", None, "not_entitled", T0 + 2_000);
         let mut reloaded: State =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        reloaded.close_due_denials(T0 + 2_000 + DENIAL_QUIET_MS);
+        reloaded.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS);
         let follow_up = reloaded.queued().last().unwrap();
         assert_eq!(
             (follow_up.count, follow_up.first_at, follow_up.last_at),
@@ -1429,7 +1640,7 @@ mod tests {
         let order: Vec<(Kind, &str)> = batch
             .events
             .iter()
-            .map(|e| (e.kind, e.gateway_id.as_str()))
+            .map(|e| (e.kind, e.gateway_id.as_deref().unwrap_or_default()))
             .collect();
         assert_eq!(
             order,
@@ -1471,7 +1682,7 @@ mod tests {
         }
         state.denied("gw-1", "dev-X", None, "not_entitled", T0);
         state.denied("gw-1", "dev-X", None, "not_entitled", T0 + 1);
-        state.close_due_denials(T0 + DENIAL_MAX_MS);
+        state.close_due_windows(T0 + DENIAL_MAX_MS);
         let batch = state.batch(T0 + DENIAL_MAX_MS);
         assert!(
             !batch.events.iter().any(|e| e.kind == Kind::Denied),
@@ -1639,7 +1850,7 @@ mod tests {
         let batch = state.batch(T0 + 4);
         assert_eq!(batch.events[0].notice_only, Some(true));
         assert_eq!(batch.events[0].flows_ended, Some(2));
-        assert_eq!(batch.events[1].gateway_id, "gw-2");
+        assert_eq!(batch.events[1].gateway_id.as_deref(), Some("gw-2"));
     }
 
     #[test]
@@ -1700,7 +1911,7 @@ mod tests {
         admit(&mut state, "gw-1", "dev-A", None, T0);
         for i in 0..MAX_QUEUED {
             state.denied("gw-1", &format!("dev-{i}"), None, "not_entitled", T0);
-            state.close_due_denials(T0 + DENIAL_MAX_MS); // keeps the held list small
+            state.close_due_windows(T0 + DENIAL_MAX_MS); // keeps the held list small
         }
         assert_eq!(state.queued().len(), MAX_QUEUED);
         assert_eq!(state.queued()[0].kind, Kind::Established);
@@ -1733,6 +1944,317 @@ mod tests {
             ]
         );
         assert_eq!(json["kind"], "established");
+    }
+
+    fn name(state: &mut State, device: &str, digest: Option<&str>, name: &str, at: i64) -> bool {
+        state.name_not_found(device, digest, name, "acme.internal", at)
+    }
+
+    #[test]
+    fn the_first_name_not_found_is_queued_at_once_and_its_repeats_in_one_follow_up_row() {
+        let mut state = State::default();
+        assert!(name(
+            &mut state,
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            T0
+        ));
+        let first = state.queued()[0].clone();
+        assert_eq!(
+            (
+                first.kind,
+                first.gateway_id.clone(),
+                first.name.as_deref(),
+                first.domain.as_deref(),
+                first.session_digest.as_deref(),
+                first.count,
+                first.first_at,
+                first.last_at,
+                first.repeat_of.clone()
+            ),
+            (
+                Kind::NameNotFound,
+                None,
+                Some("crm.acme.internal"),
+                Some("acme.internal"),
+                Some("d1"),
+                Some(1),
+                Some(T0),
+                Some(T0),
+                None
+            )
+        );
+        assert!(!name(
+            &mut state,
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            T0 + 1_000
+        ));
+        assert!(!name(
+            &mut state,
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            T0 + 2_000
+        ));
+        assert!(
+            name(&mut state, "dev-A", Some("d2"), "crm.acme.internal", T0),
+            "another session is another window"
+        );
+        assert!(
+            name(&mut state, "dev-A", None, "crm.acme.internal", T0),
+            "no session is a window of its own"
+        );
+        assert!(
+            !name(&mut state, "dev-A", None, "crm.acme.internal", T0 + 1),
+            "without a session, the device key and the name make the window"
+        );
+        assert!(
+            name(&mut state, "dev-A", Some("d1"), "erp.acme.internal", T0),
+            "another name is another window"
+        );
+        assert!(
+            name(&mut state, "dev-B", Some("d1"), "crm.acme.internal", T0),
+            "another device is another window"
+        );
+        assert_eq!(state.queued().len(), 5);
+        assert_eq!(state.close_due_windows(T0 + DENIAL_QUIET_MS - 1), 0);
+        assert_eq!(state.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS), 5);
+        // Only the windows with repeats get a follow-up row.
+        assert_eq!(state.queued().len(), 7);
+        let follow_up = state
+            .queued()
+            .iter()
+            .find(|e| e.repeat_of.as_deref() == Some(first.report_id.as_str()))
+            .expect("the follow-up of the first window");
+        assert_eq!(
+            (
+                follow_up.kind,
+                follow_up.name.as_deref(),
+                follow_up.domain.as_deref(),
+                follow_up.session_digest.as_deref(),
+                follow_up.count,
+                follow_up.first_at,
+                follow_up.last_at
+            ),
+            (
+                Kind::NameNotFound,
+                Some("crm.acme.internal"),
+                Some("acme.internal"),
+                Some("d1"),
+                Some(2),
+                Some(T0 + 1_000),
+                Some(T0 + 2_000)
+            ),
+            "the repeats' count, first and last time"
+        );
+        // Every row queued is noted for the local audit log, once.
+        let queued_ids: Vec<String> = state.queued().iter().map(|e| e.report_id.clone()).collect();
+        assert_eq!(state.take_unlogged_name_reports(), queued_ids);
+        assert!(state.take_unlogged_name_reports().is_empty());
+    }
+
+    #[test]
+    fn a_name_not_found_report_carries_no_gateway_on_the_wire() {
+        let mut state = State::default();
+        name(&mut state, "dev-A", Some("d1"), "crm.acme.internal", T0);
+        let json = serde_json::to_value(&state.queued()[0]).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "count",
+                "device_public_key",
+                "domain",
+                "first_at",
+                "kind",
+                "last_at",
+                "name",
+                "report_id",
+                "session_digest"
+            ]
+        );
+        assert_eq!(json["kind"], "name_not_found");
+    }
+
+    #[test]
+    fn name_windows_have_their_own_limit_and_never_close_a_denial_window() {
+        let mut state = State::default();
+        for i in 0..MAX_HELD_DENIALS {
+            state.denied("gw-1", &format!("dev-{i}"), None, "not_entitled", T0);
+        }
+        for i in 0..MAX_HELD_NAMES {
+            name(
+                &mut state,
+                "dev-X",
+                None,
+                &format!("n{i}.acme.internal"),
+                T0 + i as i64,
+            );
+        }
+        name(&mut state, "dev-X", None, "n0.acme.internal", T0 + 4_000); // a repeat in the oldest name window
+        assert_eq!(
+            (state.held.len(), state.held_names.len()),
+            (MAX_HELD_DENIALS, MAX_HELD_NAMES)
+        );
+        let before = state.queued().len();
+        assert!(name(
+            &mut state,
+            "dev-X",
+            None,
+            "new.acme.internal",
+            T0 + 5_000
+        ));
+        let added: Vec<&ConnectionEvent> = state.queued()[before..].iter().collect();
+        assert_eq!(
+            added.len(),
+            2,
+            "the oldest name window's follow-up row, then the new first row"
+        );
+        assert_eq!(
+            (added[0].name.as_deref(), added[0].count, added[0].first_at),
+            (Some("n0.acme.internal"), Some(1), Some(T0 + 4_000))
+        );
+        assert_eq!(added[1].name.as_deref(), Some("new.acme.internal"));
+        assert_eq!(
+            (state.held.len(), state.held_names.len()),
+            (MAX_HELD_DENIALS, MAX_HELD_NAMES),
+            "every denial window stays open"
+        );
+        // And the other way round: a new denial beyond its limit closes a denial window only.
+        state.denied("gw-1", "dev-new", None, "not_entitled", T0 + 6_000);
+        assert_eq!(state.held_names.len(), MAX_HELD_NAMES);
+        assert!(
+            state
+                .held_names
+                .iter()
+                .any(|h| h.name == "n1.acme.internal")
+        );
+    }
+
+    #[test]
+    fn a_restart_closes_every_name_window() {
+        let mut state = State::default();
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0);
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0 + 1);
+        name(&mut state, "dev-B", None, "crm.acme.internal", T0);
+        state.restart(T0 + 99);
+        assert!(state.held_names.is_empty());
+        let follow_ups: Vec<&ConnectionEvent> = state
+            .queued()
+            .iter()
+            .filter(|e| e.repeat_of.is_some())
+            .collect();
+        assert_eq!(follow_ups.len(), 1, "only the window with a repeat");
+        assert_eq!(follow_ups[0].device_public_key, "dev-A");
+    }
+
+    #[test]
+    fn over_the_limit_name_reports_are_dropped_first_then_denials() {
+        let mut state = State::default();
+        admit(&mut state, "gw-1", "dev-A", None, T0);
+        state.denied("gw-1", "dev-A", None, "not_entitled", T0);
+        for i in 0..MAX_QUEUED - 2 {
+            name(
+                &mut state,
+                "dev-A",
+                None,
+                &format!("n{i}.acme.internal"),
+                T0 + i as i64,
+            );
+        }
+        assert_eq!((state.queued().len(), state.lost_count()), (MAX_QUEUED, 0));
+        let oldest_name = state.queued()[2].report_id.clone();
+        name(
+            &mut state,
+            "dev-A",
+            None,
+            "last.acme.internal",
+            T0 + MAX_QUEUED as i64,
+        );
+        assert_eq!(state.queued().len(), MAX_QUEUED);
+        assert_eq!(
+            (state.queued()[0].kind, state.queued()[1].kind),
+            (Kind::Established, Kind::Denied),
+            "the establishment and the denial stay"
+        );
+        assert!(
+            state.queued().iter().all(|e| e.report_id != oldest_name),
+            "the oldest name_not_found report is the one dropped"
+        );
+        assert_eq!(state.lost_count(), 1);
+        assert_eq!(
+            state.queued().last().unwrap().name.as_deref(),
+            Some("last.acme.internal")
+        );
+    }
+
+    #[test]
+    fn a_name_report_that_does_not_fit_a_full_queue_of_others_is_not_logged_as_reported() {
+        let mut state = State {
+            queue: (0..MAX_QUEUED)
+                .map(|_| ConnectionEvent {
+                    reason: Some("not_entitled".to_string()),
+                    last_at: Some(T0),
+                    ..event(Kind::Denied, "gw-1", "dev-A", None)
+                })
+                .collect(),
+            ..State::default()
+        };
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0);
+        assert_eq!(state.queued().len(), MAX_QUEUED);
+        assert!(state.queued().iter().all(|e| e.kind == Kind::Denied));
+        assert_eq!(state.lost_count(), 1);
+        assert!(state.take_unlogged_name_reports().is_empty());
+    }
+
+    #[test]
+    fn a_state_file_from_before_name_not_found_still_loads() {
+        let mut state = State::default();
+        state.denied("gw-1", "dev-A", None, "not_entitled", T0);
+        let mut json = serde_json::to_value(&state).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("held_names");
+        object.remove("unlogged_name_reports");
+        let loaded: State = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.queued()[0].gateway_id.as_deref(), Some("gw-1"));
+        assert!(loaded.held_names.is_empty());
+    }
+
+    #[test]
+    fn a_name_window_survives_a_save_and_reload() {
+        let mut state = State::default();
+        name(&mut state, "dev-A", Some("d1"), "crm.acme.internal", T0);
+        name(
+            &mut state,
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            T0 + 1_000,
+        );
+        let mut reloaded: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!name(
+            &mut reloaded,
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            T0 + 2_000
+        ));
+        reloaded.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS);
+        let follow_up = reloaded.queued().last().unwrap();
+        assert_eq!(
+            (follow_up.count, follow_up.first_at, follow_up.last_at),
+            (Some(2), Some(T0 + 1_000), Some(T0 + 2_000))
+        );
     }
 
     /// TT-2250 review: two ends in one heartbeat on a full queue. Each end drops the oldest queued
@@ -1819,7 +2341,7 @@ mod tests {
         assert_eq!(state.take_change(), Change::Prompt);
         assert_eq!(state.take_change(), Change::None);
 
-        state.close_due_denials(T0 + 1);
+        state.close_due_windows(T0 + 1);
         let batch = state.batch(T0 + 1);
         state.apply_results(&batch, &HashMap::new());
         state.end_connections(T0 + 1, |_| None);

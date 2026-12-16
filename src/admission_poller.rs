@@ -88,7 +88,7 @@ use tracing::{debug, error, info, warn};
 use crate::dto::HeartbeatNode;
 use crate::flow_control::{
     AdmissionSlot, ControlPlaneState, DnsAdmissionRequest, DnsAdmissionResponse,
-    FlowAdmissionRequest, FlowReleaseRequest, handle_dns_admission_in_slot,
+    FlowAdmissionRequest, FlowReleaseRequest, NameNotFoundNote, handle_dns_admission_in_slot,
     handle_flow_admission_in_slot, handle_flow_release,
 };
 
@@ -137,6 +137,8 @@ struct ConnectorPollResponse {
     release: Option<FlowReleaseRequest>,
     /// TT-2227: DNS admission request - present when `kind == "dns_admission"`.
     dns_admission: Option<DnsAdmissionRequest>,
+    /// TT-4065: present when `kind == "name_not_found"`.
+    name_not_found: Option<NameNotFoundNote>,
 }
 
 /// Tracks one long-poll task per currently-paired Node, spawned/aborted to match each heartbeat's
@@ -543,10 +545,34 @@ async fn handle_message(
             )
             .await
         }
+        "name_not_found" => handle_name_not_found_note(node_id, state, message.name_not_found),
         "none" => {}
         other => {
             warn!(kind = %other, %node_id, "unrecognized poll response type - ignoring");
         }
+    }
+}
+
+/// TT-4065 (spec §B.22 point 9): handled right here, like a release: it needs no slot and posts
+/// nothing back. Only the local audit entry touches the disk, so it is written in the background
+/// and the poll loop never waits for it.
+fn handle_name_not_found_note(
+    node_id: &str,
+    state: &ControlPlaneState,
+    note: Option<NameNotFoundNote>,
+) {
+    let Some(note) = note else {
+        warn!(%node_id, "name_not_found message without its note - ignoring");
+        return;
+    };
+    let Some(events) = state.connection_events.clone() else {
+        return;
+    };
+    if crate::flow_control::handle_name_not_found(note, Some(&events)) {
+        let audit_log = state.audit_log.clone();
+        tokio::spawn(async move {
+            crate::flow_control::record_name_reports(&audit_log, &events).await;
+        });
     }
 }
 
@@ -2311,6 +2337,179 @@ mod tests {
         );
     }
 
+    /// Serves `bodies` on `/poll`, one per poll, then `type=none` (paced so the poller does not
+    /// spin). Returns the port, how many polls were served and the path of every other request.
+    async fn spawn_scripted_gatekeeper(
+        bodies: Vec<serde_json::Value>,
+    ) -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bodies = Arc::new(bodies);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (polls_out, others_out) = (polls.clone(), others.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (bodies, polls, others) = (bodies.clone(), polls.clone(), others.clone());
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            hyper::service::service_fn(move |req: Request<Incoming>| {
+                                let (bodies, polls, others) =
+                                    (bodies.clone(), polls.clone(), others.clone());
+                                async move {
+                                    let body = if req.uri().path().ends_with("/poll") {
+                                        let n = polls.fetch_add(1, Ordering::SeqCst);
+                                        match bodies.get(n) {
+                                            Some(body) => body.to_string(),
+                                            None => {
+                                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                                "{\"type\":\"none\"}".to_string()
+                                            }
+                                        }
+                                    } else {
+                                        others.lock().unwrap().push(req.uri().path().to_string());
+                                        "{}".to_string()
+                                    };
+                                    Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .header("Content-Type", "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, polls_out, others_out)
+    }
+
+    /// TT-4065 (spec §B.22 point 9): a `name_not_found` note, in the exact shape Gatekeeper sends
+    /// it (TT-4170), becomes one report when its signature verifies, with the session of its
+    /// `provision_token` and no gateway; one whose signature fails, and one missing its fields, are
+    /// dropped without a report and do not stop the poller. Nothing is posted back, and the local
+    /// audit log gets the report id without the name or the device key.
+    #[tokio::test]
+    async fn a_name_not_found_note_from_the_poll_becomes_one_report() {
+        use base64::Engine as _;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(
+            crate::connection_events::ConnectionEvents::load(dir.path().join("events.json")).await,
+        );
+        let audit_path = dir.path().join("audit.log");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = ControlPlaneState {
+            policy_store: Arc::new(PolicyStore::new()),
+            audit_log: Arc::new(AuditLog::new(audit_path.clone())),
+            flow_table: Arc::new(Mutex::new(FlowTable::new())),
+            recovered_packet_tx: tx,
+            connection_events: Some(events.clone()),
+        };
+        let device = crate::crypto::generate_keypair();
+        let signed = r#"{"device_id":"d-1","public_key":"k","protocol":"openvpn","provision_token":"_iwW9JAVm5D-Hv0tZ_1Wp9B2tk5o4pdDSmJ8M040V3Q"}"#;
+        let note = |name: &str, signature: String| {
+            serde_json::json!({
+                "type": "name_not_found",
+                "name_not_found": {
+                    "name": name,
+                    "domain": "acme.internal",
+                    "user_public_key": device.public_key_hex,
+                    "signature": signature,
+                    "signed_data": base64::engine::general_purpose::STANDARD.encode(signed)
+                }
+            })
+        };
+        let good = crate::crypto::sign_to_base64(&device.signing_key, signed.as_bytes());
+        let bad = crate::crypto::sign_to_base64(&device.signing_key, b"something else");
+        let (port, polls, others) = spawn_scripted_gatekeeper(vec![
+            note("forged.acme.internal", bad),
+            serde_json::json!({"type": "name_not_found", "name_not_found": {"name": "x.acme.internal"}}),
+            note("crm.acme.internal", good),
+        ])
+        .await;
+        let mut pollers = AdmissionPollers::new(port, Ipv4Addr::new(127, 0, 0, 1), state);
+        pollers.sync("c-1", &[node("n-1", "127.0.0.1")]);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let logged = std::fs::read_to_string(&audit_path).unwrap_or_default();
+            if polls.load(Ordering::SeqCst) > 3 && logged.contains("name_not_found_reported") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the note was not reported within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let queued = events.batch(chrono::Utc::now().timestamp_millis()).events;
+        assert_eq!(queued.len(), 1, "only the note whose signature verifies");
+        let report = &queued[0];
+        assert_eq!(
+            (
+                report.kind,
+                report.gateway_id.as_deref(),
+                report.name.as_deref(),
+                report.domain.as_deref(),
+                report.device_public_key.as_str(),
+                report.count
+            ),
+            (
+                crate::connection_events::Kind::NameNotFound,
+                None,
+                Some("crm.acme.internal"),
+                Some("acme.internal"),
+                device.public_key_hex.as_str(),
+                Some(1)
+            )
+        );
+        assert_eq!(
+            report.session_digest,
+            crate::live_sessions::session_digest(signed.as_bytes()),
+            "the session of the provision_token in the signed data"
+        );
+        assert!(report.session_digest.is_some());
+        assert!(
+            others.lock().unwrap().is_empty(),
+            "a note posts nothing back"
+        );
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        let entries: Vec<serde_json::Value> = logged
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|entry: &serde_json::Value| entry["event"] == "name_not_found_reported")
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["report_id"], report.report_id);
+        assert!(
+            !logged.contains("crm.acme.internal"),
+            "no name in the audit log"
+        );
+        assert!(
+            !logged.contains("acme.internal"),
+            "no domain in the audit log"
+        );
+        assert!(
+            !logged.contains(&device.public_key_hex),
+            "no device key in the audit log"
+        );
+    }
+
     #[tokio::test]
     async fn a_none_message_does_nothing() {
         let (state, _rx) = state();
@@ -2326,6 +2525,7 @@ mod tests {
                 admission: None,
                 release: None,
                 dns_admission: None,
+                name_not_found: None,
             },
             None,
         )
