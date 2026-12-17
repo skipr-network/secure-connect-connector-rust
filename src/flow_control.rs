@@ -612,19 +612,31 @@ pub fn handle_name_not_found(
 }
 
 /// Writes `name_not_found_reported` (TT-4065, spec §B.22 point 9) for every `name_not_found`
-/// report queued since the last call: the report id only, never the name or the device key.
+/// report not logged yet: the report id only, never the name or the device key. An id is
+/// forgotten only once its entry is written; after a failed write the rest wait for the next call
+/// (every heartbeat makes one), and a stop in between can at worst log one report twice, never
+/// lose it (TT-4171 review).
 pub async fn record_name_reports(
     audit_log: &AuditLog,
     events: &crate::connection_events::ConnectionEvents,
 ) {
-    for report_id in events.take_unlogged_name_reports() {
-        if let Err(error) = audit_log
-            .record(AuditEvent::NameNotFoundReported { report_id })
+    let _one_writer = events.name_audit().await;
+    let mut written = Vec::new();
+    for report_id in events.unlogged_name_reports() {
+        match audit_log
+            .record(AuditEvent::NameNotFoundReported {
+                report_id: report_id.clone(),
+            })
             .await
         {
-            tracing::error!(%error, "failed to write name_not_found_reported audit entry");
+            Ok(()) => written.push(report_id),
+            Err(error) => {
+                tracing::error!(%error, "failed to write name_not_found_reported audit entry - kept for the next attempt");
+                break;
+            }
         }
     }
+    events.name_reports_logged(&written);
 }
 
 /// TT-2250 (spec §B.22 point 3): an entitlement or lease refusal becomes a denied connection event.
@@ -2619,6 +2631,47 @@ mod tests {
             live_sessions::session_digest(signed.as_bytes())
         );
         assert_eq!(queued[0].gateway_id, None);
+    }
+
+    /// TT-4171 review: a report id is forgotten only once its `name_not_found_reported` entry is
+    /// written. A failed write keeps every id for the next attempt; two writers at once never log
+    /// one report twice.
+    #[tokio::test]
+    async fn a_name_report_stays_unlogged_until_its_audit_entry_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for name in ["a.acme.internal", "b.acme.internal", "c.acme.internal"] {
+            events.name_not_found("dev-A", None, name, "acme.internal", now);
+        }
+        let ids = events.unlogged_name_reports();
+        assert_eq!(ids.len(), 3);
+
+        // A regular file where the log's directory should be: every write fails.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let broken = AuditLog::new(dir.path().join("blocker").join("audit.log"));
+        record_name_reports(&broken, &events).await;
+        assert_eq!(
+            events.unlogged_name_reports(),
+            ids,
+            "kept after a failed write"
+        );
+
+        let path = dir.path().join("audit.log");
+        let audit = AuditLog::new(path.clone());
+        tokio::join!(
+            record_name_reports(&audit, &events),
+            record_name_reports(&audit, &events)
+        );
+        assert!(events.unlogged_name_reports().is_empty());
+        let logged: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|entry| entry["event"] == "name_not_found_reported")
+            .map(|entry| entry["report_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(logged, ids, "each report logged once, in order");
     }
 
     /// TT-4065: a note that fails its signature, lacks a field, or carries an empty or over-long

@@ -49,9 +49,12 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_QUEUED: usize = 10_000;
 /// The most connection events one heartbeat carries (§B.22 point 5). An established report with
 /// its addresses at their longest (two 253-character names, an IPv6 tunnel address) is about 1,100
-/// bytes, so 200 come to about 216 KiB; the heartbeat takes only as many from the front of the batch as keep the whole
-/// request, the unresolved-host list included, within `dto::HEARTBEAT_BODY_BUDGET_BYTES`
-/// (`main::connection_events_within_body_limit`), and the rest wait for the next heartbeat.
+/// bytes, so 200 come to about 216 KiB; a `name_not_found` report with a 253-character name and
+/// domain is about 940 bytes, about 183 KiB for 200. With a long unresolved-host list either can
+/// pass the Agent's 256 KiB limit, so the heartbeat takes only as many from the front of the batch
+/// as keep the whole request, the unresolved-host list included, within
+/// `dto::HEARTBEAT_BODY_BUDGET_BYTES` (`main::connection_events_within_body_limit`), and the rest
+/// wait for the next heartbeat.
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
@@ -440,7 +443,8 @@ pub struct State {
     #[serde(default)]
     unlogged_drops: u64,
     /// Ids of queued `name_not_found` reports not yet written to the local audit log
-    /// (`name_not_found_reported`, §B.22 point 9).
+    /// (`name_not_found_reported`, §B.22 point 9). An id leaves only once its entry is written, so
+    /// a failed write or a stop in between logs it later instead of never (TT-4171 review).
     #[serde(default)]
     unlogged_name_reports: Vec<String>,
     /// The strongest change since the wrapper last asked; never saved. Every mutator sets it, so
@@ -1065,6 +1069,10 @@ impl State {
         self.push(event, now_ms);
         if self.queue.last().is_some_and(|e| e.report_id == report_id) {
             self.unlogged_name_reports.push(report_id);
+            // Bounded like the queue, should the audit log stay unwritable for long.
+            if self.unlogged_name_reports.len() > MAX_QUEUED {
+                self.unlogged_name_reports.remove(0);
+            }
         }
     }
 
@@ -1218,13 +1226,19 @@ impl State {
         drops
     }
 
-    /// The `name_not_found` reports not yet written to the local audit log, now taken.
-    fn take_unlogged_name_reports(&mut self) -> Vec<String> {
-        let ids = std::mem::take(&mut self.unlogged_name_reports);
-        if !ids.is_empty() {
+    /// The `name_not_found` reports not yet written to the local audit log, oldest first. They stay
+    /// until [`State::name_reports_logged`] is told their entries are written.
+    fn unlogged_name_reports(&self) -> Vec<String> {
+        self.unlogged_name_reports.clone()
+    }
+
+    /// The local audit log now holds an entry for each of `ids`.
+    fn name_reports_logged(&mut self, ids: &[String]) {
+        let before = self.unlogged_name_reports.len();
+        self.unlogged_name_reports.retain(|id| !ids.contains(id));
+        if self.unlogged_name_reports.len() != before {
             self.mark(Change::Prompt);
         }
-        ids
     }
 }
 
@@ -1283,6 +1297,9 @@ pub struct ConnectionEvents {
     /// One file write at a time. A snapshot is taken only once this is held, so the file is never
     /// replaced by an older snapshot than the one it holds.
     writing: tokio::sync::Mutex<()>,
+    /// One writer of `name_not_found_reported` entries at a time, so the poll loop's background
+    /// write and the heartbeat's never log the same report twice.
+    name_audit: tokio::sync::Mutex<()>,
 }
 
 struct Inner {
@@ -1323,6 +1340,7 @@ impl ConnectionEvents {
             }),
             wake: Notify::new(),
             writing: tokio::sync::Mutex::new(()),
+            name_audit: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1437,9 +1455,19 @@ impl ConnectionEvents {
         self.update(State::take_unlogged_drops)
     }
 
-    /// The `name_not_found` reports queued since the last call, for the local audit log.
-    pub fn take_unlogged_name_reports(&self) -> Vec<String> {
-        self.update(State::take_unlogged_name_reports)
+    /// See [`State::unlogged_name_reports`]. Hold [`ConnectionEvents::name_audit`] while writing them.
+    pub fn unlogged_name_reports(&self) -> Vec<String> {
+        self.lock().state.unlogged_name_reports()
+    }
+
+    /// See [`State::name_reports_logged`].
+    pub fn name_reports_logged(&self, ids: &[String]) {
+        self.update(|state| state.name_reports_logged(ids));
+    }
+
+    /// Held by the one writer of `name_not_found_reported` entries.
+    pub async fn name_audit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.name_audit.lock().await
     }
 
     /// See [`State::apply_results`].
@@ -2262,10 +2290,13 @@ mod tests {
             ),
             "the repeats' count, first and last time"
         );
-        // Every row queued is noted for the local audit log, once.
+        // Every row queued is noted for the local audit log, once, and stays until written.
         let queued_ids: Vec<String> = state.queued().iter().map(|e| e.report_id.clone()).collect();
-        assert_eq!(state.take_unlogged_name_reports(), queued_ids);
-        assert!(state.take_unlogged_name_reports().is_empty());
+        assert_eq!(state.unlogged_name_reports(), queued_ids);
+        state.name_reports_logged(&queued_ids[..2]);
+        assert_eq!(state.unlogged_name_reports(), queued_ids[2..].to_vec());
+        state.name_reports_logged(&queued_ids);
+        assert!(state.unlogged_name_reports().is_empty());
     }
 
     #[test]
@@ -2425,7 +2456,7 @@ mod tests {
         assert_eq!(state.queued().len(), MAX_QUEUED);
         assert!(state.queued().iter().all(|e| e.kind == Kind::Denied));
         assert_eq!(state.lost_count(), 1);
-        assert!(state.take_unlogged_name_reports().is_empty());
+        assert!(state.unlogged_name_reports().is_empty());
     }
 
     #[test]

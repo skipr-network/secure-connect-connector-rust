@@ -10,7 +10,9 @@ operator-action: deploy the Portal with TT-4167 before this Connector; an older 
   open at once, apart from the 1,000 denial windows; a new one beyond that closes the oldest of these early, never a
   denial window. A restart closes them all.
 - A full report queue drops these reports first, oldest first, then denials.
-- The local audit log gets `name_not_found_reported` with the report id only, never the name or the device key.
+- The local audit log gets `name_not_found_reported` with the report id only, never the name or the device key. A
+  report is forgotten for the audit log only once its entry is written, so a failed write is retried on the next
+  heartbeat instead of being lost.
 - A note with an empty name or domain, or one longer than 253 characters, is dropped.
 - Rolling back to an older Connector while such a report is still queued makes it read `connection-events.json` as
   corrupt and start with empty connection-event state.
