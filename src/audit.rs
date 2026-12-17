@@ -150,6 +150,16 @@ pub enum AuditEvent {
     ConnectionEventRejected {
         report_id: String,
     },
+    /// TT-4065 (spec §B.22 point 9): a `name_not_found` report was queued for the Portal. Only its
+    /// id: the name and the device key are a browsing record and stay out of this log.
+    NameNotFoundReported {
+        report_id: String,
+    },
+    /// TT-4065 (spec §B.22 point 9): `name_not_found` notes dropped without a report because every
+    /// name window was open. A count only.
+    NameNotFoundNotesDropped {
+        count: u64,
+    },
     /// TT-2464 (spec §B.10): an entitlement refresh ended this device's active admitted flow(s)
     /// to this gateway, and a gateway-end report was queued for it.
     FlowsEnded {

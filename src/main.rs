@@ -712,6 +712,11 @@ async fn run_heartbeat(
         }
         _ => None,
     };
+    // TT-4065 (spec §B.22 point 9): closing a window above may have queued a `name_not_found`
+    // follow-up; its local audit entry does not wait for the heartbeat's reply.
+    if let Some(turn) = &connection_events {
+        flow_control::record_name_reports(audit_log, turn.events).await;
+    }
     let mut request = dto::ConnectorHeartbeatRequest {
         connector_public_key: connector_public_key.to_string(),
         unresolved_endpoint_hosts,
@@ -4154,6 +4159,15 @@ mod tests {
         agent_identity: &crypto::KeyPair,
         bundles_json: &'static str,
     ) -> impl Fn(&wiremock::Request) -> ResponseTemplate + use<> {
+        answering_heartbeat(agent_identity, bundles_json, "accepted")
+    }
+
+    /// A heartbeat reply that gives every connection event the request carried `result`.
+    fn answering_heartbeat(
+        agent_identity: &crypto::KeyPair,
+        bundles_json: &'static str,
+        result: &'static str,
+    ) -> impl Fn(&wiremock::Request) -> ResponseTemplate + use<> {
         let signing_key = agent_identity.signing_key.clone();
         move |request: &wiremock::Request| {
             let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
@@ -4161,12 +4175,7 @@ mod tests {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|e| {
-                    (
-                        e["report_id"].as_str().unwrap().to_string(),
-                        "accepted".into(),
-                    )
-                })
+                .map(|e| (e["report_id"].as_str().unwrap().to_string(), result.into()))
                 .collect();
             let body = format!(
                 r#"{{"connector_id":"c-1","connector_public_key":"pk-1","generated_at":"2026-08-27T10:00:00Z","expires_at":"2099-01-01T00:00:00Z","nonce":"{}","policy_bundles":{bundles_json},"node_list":[],"connection_event_results":{}}}"#,
@@ -4322,6 +4331,147 @@ mod tests {
         assert!(
             events.batch(i64::MAX / 2).events.is_empty(),
             "every event was accepted"
+        );
+    }
+
+    /// TT-4065 (spec §B.22 point 9), through run_heartbeat: a due `name_not_found` window closes
+    /// when the heartbeat is composed, and the request carries the first row and then its follow-up,
+    /// without a gateway; the local audit log names both reports and holds neither the name nor the
+    /// device key. A Portal without TT-4167 answers the unknown kind `rejected`: the reports leave
+    /// the queue and are logged as rejected, and the heartbeat itself succeeds.
+    #[tokio::test]
+    async fn run_heartbeat_sends_name_not_found_reports_and_a_rejection_drops_them() {
+        let agent_identity = crypto::generate_keypair();
+        let registry_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/agents/10.0.0.5/permitted-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ip_address": "10.0.0.5",
+                "permitted_key": agent_identity.public_key_hex
+            })))
+            .mount(&registry_server)
+            .await;
+        let agent_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/connectors/heartbeat"))
+            .respond_with(answering_heartbeat(&agent_identity, "[]", "rejected"))
+            .mount(&agent_server)
+            .await;
+        let config = config(registry_server.uri());
+        let http = reqwest::Client::new();
+        let registry_client = RegistryClient::new(http.clone(), config.registry_base_url.clone());
+        let heartbeat_client = HeartbeatClient::new(http);
+        let (agent_directory, _agents_json) = test_agent_directory(agent_server.uri()).await;
+        let policy_store = PolicyStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log = AuditLog::new(dir.path().join("audit.log"));
+        let gateway_end_queue =
+            gateway_end::GatewayEndQueue::load(dir.path().join("pending-gateway-end-reports.json"))
+                .await;
+        let events =
+            connection_events::ConnectionEvents::load(dir.path().join("connection-events.json"))
+                .await;
+        // A window opened two hours ago with one repeat: past its 60-minute maximum, so due.
+        let opened = chrono::Utc::now().timestamp_millis() - 2 * 60 * 60 * 1000;
+        assert!(events.name_not_found(
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            "acme.internal",
+            opened
+        ));
+        assert!(!events.name_not_found(
+            "dev-A",
+            Some("d1"),
+            "crm.acme.internal",
+            "acme.internal",
+            opened + 1_000
+        ));
+        let tunnel_manager = Mutex::new(TunnelManager::new(
+            boringtun::x25519::StaticSecret::random_from_rng(rand_core::OsRng),
+        ));
+        let wg_socket = wg_socket().await;
+        let flow_table = std::sync::Mutex::new(FlowTable::new());
+        let dns_cache = dns_cache::DnsCache::new();
+        let mut admission_pollers = admission_pollers();
+        run_heartbeat(
+            "pk-1",
+            &agent_directory,
+            &registry_client,
+            &heartbeat_client,
+            &policy_store,
+            &audit_log,
+            &tunnel_manager,
+            &wg_socket,
+            &flow_table,
+            &dns_cache,
+            &mut admission_pollers,
+            &gateway_end_queue,
+            Some(ConnectionEventsTurn {
+                events: &events,
+                carry: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let requests = agent_server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let sent = body["connection_events"].as_array().unwrap();
+        assert_eq!(sent.len(), 2);
+        let (first, follow_up) = (&sent[0], &sent[1]);
+        for report in sent {
+            assert_eq!(report["kind"], "name_not_found");
+            assert_eq!(report["name"], "crm.acme.internal");
+            assert_eq!(report["domain"], "acme.internal");
+            assert_eq!(report["device_public_key"], "dev-A");
+            assert_eq!(report["session_digest"], "d1");
+            assert!(report.get("gateway_id").is_none(), "no gateway_id");
+        }
+        assert_eq!(
+            (first["count"].as_u64(), first["first_at"].as_i64()),
+            (Some(1), Some(opened))
+        );
+        assert!(first.get("repeat_of").is_none());
+        assert_eq!(follow_up["repeat_of"], first["report_id"]);
+        assert_eq!(
+            (
+                follow_up["count"].as_u64(),
+                follow_up["first_at"].as_i64(),
+                follow_up["last_at"].as_i64()
+            ),
+            (Some(1), Some(opened + 1_000), Some(opened + 1_000))
+        );
+
+        let audit = read_audit_lines(&dir);
+        let reported: Vec<&serde_json::Value> = audit
+            .iter()
+            .filter(|e| e["event"] == "name_not_found_reported")
+            .collect();
+        assert_eq!(reported.len(), 2);
+        assert_eq!(reported[0]["report_id"], first["report_id"]);
+        assert_eq!(reported[1]["report_id"], follow_up["report_id"]);
+        let rejected: Vec<&serde_json::Value> = audit
+            .iter()
+            .filter(|e| e["event"] == "connection_event_rejected")
+            .collect();
+        assert_eq!(
+            rejected.len(),
+            2,
+            "an older Portal rejects the unknown kind"
+        );
+        let raw = std::fs::read_to_string(dir.path().join("audit.log")).unwrap();
+        assert!(
+            !raw.contains("acme.internal"),
+            "no name or domain in the audit log"
+        );
+        assert!(!raw.contains("dev-A"), "no device key in the audit log");
+        assert!(
+            events
+                .batch(chrono::Utc::now().timestamp_millis())
+                .events
+                .is_empty(),
+            "a rejected report is not sent again"
         );
     }
 

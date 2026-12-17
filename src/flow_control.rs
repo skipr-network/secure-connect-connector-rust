@@ -148,6 +148,19 @@ pub struct DnsAdmissionRequest {
     pub signed_data: Option<String>,
 }
 
+/// TT-4065 (spec §B.13 point 6, §B.22 point 9): the node's note that a device looked up a name
+/// under the Enterprise's own domains that is no Private Gateway hostname and that the public
+/// resolver says does not exist. Needs no answer and is never waited for. Every field is optional
+/// on the wire so a malformed note is dropped on its own instead of failing the whole poll response.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NameNotFoundNote {
+    pub name: Option<String>,
+    pub domain: Option<String>,
+    pub user_public_key: Option<String>,
+    pub signature: Option<String>,
+    pub signed_data: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DnsAdmissionResponse {
     pub decision: String,
@@ -411,7 +424,13 @@ async fn authenticate_and_decide(
     // signed_data) triple only verifies once signed_data is base64-decoded
     // first. A decode failure here is treated the same as any other
     // malformed-signature input - refused, not propagated.
-    let Ok(signed_message) = BASE64.decode(&signed_data) else {
+    //
+    // A failed signature is itself a deny decision (acceptance criteria:
+    // "Connector... makes an allow/deny decision... a local audit entry is
+    // recorded"), not just an early exit - best-effort, same as
+    // decide_access_and_audit.
+    let Some(signed_message) = verified_signed_message(&user_public_key, &signature, &signed_data)
+    else {
         if let Err(error) = audit_log
             .record(AuditEvent::AccessRefused {
                 gateway_id: gateway_id.to_string(),
@@ -424,22 +443,6 @@ async fn authenticate_and_decide(
         }
         return AdmissionOutcome::Refused("invalid_signature");
     };
-    if !crypto::verify_base64(&user_public_key, &signed_message, &signature) {
-        // This is itself a deny decision (acceptance criteria: "Connector...
-        // makes an allow/deny decision... a local audit entry is recorded"),
-        // not just an early exit - best-effort, same as decide_access_and_audit.
-        if let Err(error) = audit_log
-            .record(AuditEvent::AccessRefused {
-                gateway_id: gateway_id.to_string(),
-                device_public_key: user_public_key.clone(),
-                reason: "invalid_signature".to_string(),
-            })
-            .await
-        {
-            tracing::error!(%error, "failed to write invalid-signature audit entry");
-        }
-        return AdmissionOutcome::Refused("invalid_signature");
-    }
 
     // A cryptographically valid signature proves possession of
     // user_public_key (spec §B.9); which gateway_id it's presented for is
@@ -543,6 +546,114 @@ async fn authenticate_and_decide(
             AdmissionOutcome::Refused(lease_wire_reason(reason))
         }
         LeaseOutcome::Undecided(reason) => AdmissionOutcome::Undecided(reason),
+    }
+}
+
+/// The signed message, once `signature` over the base64-decoded `signed_data` verifies with
+/// `user_public_key` (spec §B.9 point 1); `None` when either step fails. Shared by every admission
+/// and the `name_not_found` note (TT-4065), so they can never drift on what counts as valid.
+fn verified_signed_message(
+    user_public_key: &str,
+    signature: &str,
+    signed_data: &str,
+) -> Option<Vec<u8>> {
+    let signed_message = BASE64.decode(signed_data).ok()?;
+    crypto::verify_base64(user_public_key, &signed_message, signature).then_some(signed_message)
+}
+
+/// TT-4065 (spec §B.22 point 9): a `name_not_found` note becomes a report, collapsed like a denial.
+/// The signature is checked as for any admission; a note that fails it, or that lacks a field, is
+/// dropped without a report. No entitlement or lease check: the name is no gateway. Memory only
+/// (TT-2514): the poll loop never waits for the disk. Returns true when a row was queued.
+///
+/// The name and the device key are a browsing record (TT-2882): never logged above DEBUG, and a
+/// dropped note logs neither.
+pub fn handle_name_not_found(
+    note: NameNotFoundNote,
+    events: Option<&crate::connection_events::ConnectionEvents>,
+) -> bool {
+    use crate::connection_events::MAX_NAME_LEN;
+    let Some(events) = events else {
+        return false;
+    };
+    let (Some(name), Some(domain), Some(user_public_key), Some(signature), Some(signed_data)) = (
+        note.name,
+        note.domain,
+        note.user_public_key,
+        note.signature,
+        note.signed_data,
+    ) else {
+        tracing::debug!("name_not_found note without all its fields - dropped");
+        return false;
+    };
+    // The Portal rejects an empty name or domain; one longer than a DNS name could never fit a
+    // heartbeat and would hold up every report behind it.
+    if name.is_empty()
+        || domain.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || domain.len() > MAX_NAME_LEN
+    {
+        tracing::debug!("name_not_found note with an empty or over-long name or domain - dropped");
+        return false;
+    }
+    let Some(signed_message) = verified_signed_message(&user_public_key, &signature, &signed_data)
+    else {
+        tracing::debug!("name_not_found note whose signature does not verify - dropped");
+        return false;
+    };
+    let session_digest = live_sessions::session_digest(&signed_message);
+    events.name_not_found(
+        &user_public_key,
+        session_digest.as_deref(),
+        &name,
+        &domain,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// Writes `name_not_found_reported` (TT-4065, spec §B.22 point 9) for every `name_not_found`
+/// report not logged yet: the report id only, never the name or the device key. Then writes
+/// `name_not_found_notes_dropped` with the count of notes dropped since, if any. An id is
+/// forgotten only once its entry is written; after a failed write the rest wait for the next call
+/// (every heartbeat makes one), and a stop in between can at worst log one report twice, never
+/// lose it (TT-4171 review).
+pub async fn record_name_reports(
+    audit_log: &AuditLog,
+    events: &crate::connection_events::ConnectionEvents,
+) {
+    let _one_writer = events.name_audit().await;
+    let mut written = Vec::new();
+    for report_id in events.unlogged_name_reports() {
+        match audit_log
+            .record(AuditEvent::NameNotFoundReported {
+                report_id: report_id.clone(),
+            })
+            .await
+        {
+            Ok(()) => written.push(report_id),
+            Err(error) => {
+                tracing::error!(%error, "failed to write name_not_found_reported audit entry - kept for the next attempt");
+                break;
+            }
+        }
+    }
+    events.name_reports_logged(&written);
+    // Notes dropped because every name window was open (§B.22 point 9): counted once written.
+    let dropped = events.unlogged_dropped_notes();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "name_not_found notes dropped - every name window was open"
+        );
+        match audit_log
+            .record(AuditEvent::NameNotFoundNotesDropped { count: dropped })
+            .await
+        {
+            Ok(()) => events.dropped_notes_logged(dropped),
+            Err(error) => {
+                tracing::error!(%error, "failed to write name_not_found_notes_dropped audit entry - kept for the next attempt");
+            }
+        }
     }
 }
 
@@ -2483,6 +2594,252 @@ mod tests {
         crate::connection_events::ConnectionEvents::load(dir.join("connection-events.json")).await
     }
 
+    fn name_note(
+        name: &str,
+        domain: &str,
+        device: &crypto::KeyPair,
+        signed: &str,
+        signature: String,
+    ) -> NameNotFoundNote {
+        NameNotFoundNote {
+            name: Some(name.to_string()),
+            domain: Some(domain.to_string()),
+            user_public_key: Some(device.public_key_hex.clone()),
+            signature: Some(signature),
+            signed_data: Some(BASE64.encode(signed)),
+        }
+    }
+
+    /// TT-4065 (spec §B.22 point 9): a verified note is reported with the session of its token and
+    /// no gateway; it needs no entitlement, so a key entitled nowhere is reported too.
+    #[tokio::test]
+    async fn a_verified_name_not_found_note_is_reported_without_an_entitlement_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let device = crypto::generate_keypair();
+        let signed = signed_request(Some(TOKEN));
+        let signature = crypto::sign_to_base64(&device.signing_key, signed.as_bytes());
+        assert!(handle_name_not_found(
+            name_note(
+                "crm.acme.internal",
+                "acme.internal",
+                &device,
+                &signed,
+                signature.clone()
+            ),
+            Some(&events)
+        ));
+        assert!(
+            !handle_name_not_found(
+                name_note(
+                    "crm.acme.internal",
+                    "acme.internal",
+                    &device,
+                    &signed,
+                    signature
+                ),
+                Some(&events)
+            ),
+            "a repeat only counts"
+        );
+        let queued = queued(&events);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].session_digest,
+            live_sessions::session_digest(signed.as_bytes())
+        );
+        assert_eq!(queued[0].gateway_id, None);
+    }
+
+    /// TT-4171 review: a report id is forgotten only once its `name_not_found_reported` entry is
+    /// written. A failed write keeps every id for the next attempt; two writers at once never log
+    /// one report twice.
+    #[tokio::test]
+    async fn a_name_report_stays_unlogged_until_its_audit_entry_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for name in ["a.acme.internal", "b.acme.internal", "c.acme.internal"] {
+            events.name_not_found("dev-A", None, name, "acme.internal", now);
+        }
+        let ids = events.unlogged_name_reports();
+        assert_eq!(ids.len(), 3);
+
+        // A regular file where the log's directory should be: every write fails.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let broken = AuditLog::new(dir.path().join("blocker").join("audit.log"));
+        record_name_reports(&broken, &events).await;
+        assert_eq!(
+            events.unlogged_name_reports(),
+            ids,
+            "kept after a failed write"
+        );
+
+        let path = dir.path().join("audit.log");
+        let audit = AuditLog::new(path.clone());
+        tokio::join!(
+            record_name_reports(&audit, &events),
+            record_name_reports(&audit, &events)
+        );
+        assert!(events.unlogged_name_reports().is_empty());
+        let logged: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|entry| entry["event"] == "name_not_found_reported")
+            .map(|entry| entry["report_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(logged, ids, "each report logged once, in order");
+    }
+
+    /// TT-4171 review (spec §B.22 point 9): notes dropped because every name window was open are
+    /// counted in the local audit log once, after the report ids, and the count is kept until it is
+    /// written.
+    #[tokio::test]
+    async fn dropped_name_notes_are_counted_in_the_audit_log() {
+        use crate::connection_events::MAX_HELD_NAMES;
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..MAX_HELD_NAMES + 3 {
+            events.name_not_found(
+                "dev-A",
+                None,
+                &format!("n{i}.acme.internal"),
+                "acme.internal",
+                now,
+            );
+        }
+        assert_eq!(events.unlogged_dropped_notes(), 3);
+
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let broken = AuditLog::new(dir.path().join("blocker").join("audit.log"));
+        record_name_reports(&broken, &events).await;
+        assert_eq!(
+            events.unlogged_dropped_notes(),
+            3,
+            "kept after a failed write"
+        );
+
+        let path = dir.path().join("audit.log");
+        record_name_reports(&AuditLog::new(path.clone()), &events).await;
+        assert_eq!(events.unlogged_dropped_notes(), 0);
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let reported = entries
+            .iter()
+            .filter(|e| e["event"] == "name_not_found_reported")
+            .count();
+        assert_eq!(reported, MAX_HELD_NAMES);
+        let dropped: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e["event"] == "name_not_found_notes_dropped")
+            .collect();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["count"], 3);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("acme.internal")
+        );
+    }
+
+    /// TT-4065: a note that fails its signature, lacks a field, or carries an empty or over-long
+    /// name or domain is dropped without a report.
+    #[tokio::test]
+    async fn an_unverified_or_malformed_name_not_found_note_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let device = crypto::generate_keypair();
+        let other = crypto::generate_keypair();
+        let signed = signed_request(Some(TOKEN));
+        let good = crypto::sign_to_base64(&device.signing_key, signed.as_bytes());
+        let long = format!("{}.acme.internal", "a".repeat(240));
+        let cases = vec![
+            (
+                "signed for other data",
+                name_note(
+                    "crm.acme.internal",
+                    "acme.internal",
+                    &device,
+                    &signed,
+                    crypto::sign_to_base64(&device.signing_key, b"other"),
+                ),
+            ),
+            (
+                "signed by another key",
+                name_note(
+                    "crm.acme.internal",
+                    "acme.internal",
+                    &device,
+                    &signed,
+                    crypto::sign_to_base64(&other.signing_key, signed.as_bytes()),
+                ),
+            ),
+            (
+                "signed_data not base64",
+                NameNotFoundNote {
+                    signed_data: Some("not base64!".to_string()),
+                    ..name_note(
+                        "crm.acme.internal",
+                        "acme.internal",
+                        &device,
+                        &signed,
+                        good.clone(),
+                    )
+                },
+            ),
+            (
+                "no signature",
+                NameNotFoundNote {
+                    signature: None,
+                    ..name_note(
+                        "crm.acme.internal",
+                        "acme.internal",
+                        &device,
+                        &signed,
+                        good.clone(),
+                    )
+                },
+            ),
+            (
+                "no domain",
+                NameNotFoundNote {
+                    domain: None,
+                    ..name_note(
+                        "crm.acme.internal",
+                        "acme.internal",
+                        &device,
+                        &signed,
+                        good.clone(),
+                    )
+                },
+            ),
+            (
+                "empty name",
+                name_note("", "acme.internal", &device, &signed, good.clone()),
+            ),
+            (
+                "name over 253 characters",
+                name_note(&long, "acme.internal", &device, &signed, good.clone()),
+            ),
+        ];
+        for (case, note) in cases {
+            assert!(!handle_name_not_found(note, Some(&events)), "{case}");
+        }
+        assert!(queued(&events).is_empty());
+        assert!(
+            !handle_name_not_found(
+                name_note("crm.acme.internal", "acme.internal", &device, &signed, good),
+                None
+            ),
+            "without connection events nothing is reported"
+        );
+    }
+
     /// The connection events the next heartbeat would carry.
     fn queued(
         events: &crate::connection_events::ConnectionEvents,
@@ -2528,7 +2885,7 @@ mod tests {
         let queued = queued(&events);
         assert_eq!(queued.len(), 1, "one connection, however many flows");
         assert_eq!(queued[0].kind, Kind::Established);
-        assert_eq!(queued[0].gateway_id, "gw-1");
+        assert_eq!(queued[0].gateway_id.as_deref(), Some("gw-1"));
         assert_eq!(queued[0].device_public_key, device.public_key_hex);
         assert_eq!(queued[0].user_id.as_deref(), Some("u-1"));
         assert!(queued[0].connection_id.is_some());
