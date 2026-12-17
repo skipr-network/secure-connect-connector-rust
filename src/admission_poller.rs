@@ -573,6 +573,7 @@ async fn handle_admission(
         request,
         &mut slot,
         state.connection_events.as_deref(),
+        Some(&state.dns_cache),
     )
     .await;
 
@@ -910,6 +911,7 @@ mod tests {
                 flow_table: Arc::new(Mutex::new(FlowTable::new())),
                 recovered_packet_tx: tx,
                 connection_events: None,
+                dns_cache: Arc::new(crate::dns_cache::DnsCache::new()),
             },
             rx,
         )
@@ -1586,6 +1588,7 @@ mod tests {
                 transport: None,
                 gateway_address: None,
                 destination_port: None,
+                assigned_vpn_ip: None,
             };
             state.flow_table.lock().unwrap().buffer_pending_packet(
                 "n-1",
@@ -1646,6 +1649,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         };
 
         handle_admission(
