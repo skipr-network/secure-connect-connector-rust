@@ -828,8 +828,14 @@ impl State {
 
     /// The reports to send on the next heartbeat, after dropping those past the retention
     /// (§B.22 point 5). Order: notice-only ends, then removal ends (each right after its own
-    /// establishment when that is still queued), then everything else in queue order. An end is
-    /// sent only after its establishment was accepted, or in the same batch right after it.
+    /// establishment when that is still queued), then everything else but `name_not_found` in
+    /// queue order, and last the `name_not_found` reports in queue order, in the places left. An
+    /// end is sent only after its establishment was accepted, or in the same batch right after it.
+    ///
+    /// `name_not_found` reports go last (TT-4171 review): they are the least important, dropped
+    /// first when the queue is full, and a burst of them must not hold back denials, establishments
+    /// and ends for the length of their backlog. The heartbeat cuts a batch from its end to fit the
+    /// body limit, so they are also the first to wait for the next heartbeat.
     pub fn batch(&mut self, now_ms: i64) -> Batch {
         self.drop_expired(now_ms);
         if self.frozen_lost.is_none()
@@ -890,8 +896,19 @@ impl State {
             }
             take(index, &mut taken);
         }
-        // Everything else, in queue order.
-        for (index, event) in self.queue.iter().enumerate() {
+        // Everything else, in queue order: `name_not_found` reports only in the places left.
+        for (index, event) in self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind != Kind::NameNotFound)
+            .chain(
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.kind == Kind::NameNotFound),
+            )
+        {
             if taken.len() >= MAX_PER_HEARTBEAT {
                 break;
             }
@@ -2438,6 +2455,79 @@ mod tests {
             state.queued().last().unwrap().name.as_deref(),
             Some("last.acme.internal")
         );
+    }
+
+    /// TT-4171 review: a backlog of `name_not_found` reports never holds back the other kinds.
+    /// They take only the places the others leave, oldest first.
+    #[test]
+    fn name_not_found_reports_take_only_the_places_other_reports_leave() {
+        let mut state = State::default();
+        for i in 0..250 {
+            name(
+                &mut state,
+                "dev-A",
+                None,
+                &format!("n{i}.acme.internal"),
+                T0 + i as i64,
+            );
+        }
+        for i in 0..10 {
+            state.denied("gw-1", &format!("dev-{i}"), None, "not_entitled", T0 + 300);
+        }
+        admit(&mut state, "gw-1", "dev-B", None, T0 + 301);
+
+        let batch = state.batch(T0 + 302);
+        assert_eq!(batch.events.len(), MAX_PER_HEARTBEAT);
+        let kinds: Vec<Kind> = batch.events.iter().map(|e| e.kind).collect();
+        assert!(
+            kinds[..11].iter().all(|k| *k != Kind::NameNotFound),
+            "every other report goes first: {:?}",
+            &kinds[..11]
+        );
+        assert_eq!(kinds[10], Kind::Established);
+        let names: Vec<&str> = batch.events[11..]
+            .iter()
+            .map(|e| e.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names.len(), MAX_PER_HEARTBEAT - 11);
+        assert_eq!(names[0], "n0.acme.internal", "oldest first");
+        assert_eq!(names[names.len() - 1], "n188.acme.internal");
+    }
+
+    /// A `name_not_found` follow-up still goes only right after its first row, or once that row
+    /// was answered, also now that these reports go last.
+    #[test]
+    fn a_name_follow_up_waits_for_its_first_row() {
+        let mut state = State::default();
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0);
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0 + 1);
+        state.close_due_windows(T0 + 1 + DENIAL_QUIET_MS);
+        state.denied("gw-1", "dev-B", None, "not_entitled", T0 + 2);
+        let batch = state.batch(T0 + 2 + DENIAL_QUIET_MS);
+        let order: Vec<(Kind, bool)> = batch
+            .events
+            .iter()
+            .map(|e| (e.kind, e.repeat_of.is_some()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (Kind::Denied, false),
+                (Kind::NameNotFound, false),
+                (Kind::NameNotFound, true)
+            ]
+        );
+
+        // With the first row cut off by the limit, its follow-up is not sent either.
+        let mut state = State::default();
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0);
+        name(&mut state, "dev-A", None, "crm.acme.internal", T0 + 1);
+        state.close_due_windows(T0 + 1 + DENIAL_QUIET_MS);
+        for i in 0..MAX_PER_HEARTBEAT {
+            state.denied("gw-1", &format!("dev-{i}"), None, "not_entitled", T0 + 2);
+        }
+        let batch = state.batch(T0 + 2 + DENIAL_QUIET_MS);
+        assert!(batch.events.iter().all(|e| e.kind == Kind::Denied));
     }
 
     #[test]
