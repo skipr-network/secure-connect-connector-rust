@@ -891,16 +891,6 @@ async fn run_heartbeat(
         }
     }
     if let Some(turn) = &connection_events {
-        establish_newly_served(
-            turn.events,
-            &newly_served,
-            &new_bundles,
-            dns_cache,
-            audit_log,
-        )
-        .await;
-    }
-    if let Some(turn) = &connection_events {
         let snapshot_accepted = matches!(
             snapshot_update,
             live_sessions::SnapshotUpdate::Accepted { .. }
@@ -954,6 +944,23 @@ async fn run_heartbeat(
     dns_cache
         .refresh(collect_endpoint_hosts(&new_bundles))
         .await;
+
+    // TT-4064 (spec §B.22 points 1 and 5): a flow a rule added on this heartbeat starts serving is
+    // established only now, after the refresh, so its report carries the address a host name new to
+    // this Connector resolved to. The flows have already passed this heartbeat's removal, session and
+    // node checks, and the rule forwards nothing to the host before it is resolved. The refresh stays
+    // after the removals, so a slow lookup never delays them; a name that still does not resolve is
+    // left out of the report.
+    if let Some(turn) = &connection_events {
+        establish_newly_served(
+            turn.events,
+            &newly_served,
+            &new_bundles,
+            dns_cache,
+            audit_log,
+        )
+        .await;
+    }
 
     Ok(connector_virtual_ip)
 }
@@ -6428,5 +6435,200 @@ mod tests {
             })
             .unwrap();
         [8080, 443, 22][established]
+    }
+
+    /// TT-4064 review: every flow a removal closes that belonged to an open connection is counted
+    /// on that connection's end, whatever happened to its rule in between. A TCP flow admitted under
+    /// a `TCP 443` rule opens the `TCP/443` connection; the rule then becomes `TCP_UDP 443`, which
+    /// still serves the flow. The removal must still count the flow on the `TCP/443` end - with 0
+    /// there, the Portal would make no notice for the device.
+    #[test]
+    fn a_removal_counts_a_flow_on_its_connection_after_the_rules_transport_changed() {
+        use connection_events::{
+            Addresses, ConnectionFlow, ConnectionKey, Kind, Observation, RuleKey, State,
+        };
+        let table = std::sync::Mutex::new(FlowTable::new());
+        let tcp_443 = named_rule(dto::RuleTransport::Tcp, 443, "10.0.0.4");
+        admit_in_session(
+            &table,
+            40001,
+            Some(dialled_to(flow_table::Transport::Tcp, 443)),
+            vec![tcp_443],
+            "d1",
+        );
+        let mut state = State::default();
+        state.flow_admitted(
+            &ConnectionFlow {
+                key: ConnectionKey {
+                    gateway_id: "gw-1".to_string(),
+                    device_public_key: "dev-A".to_string(),
+                    session_digest: Some("d1".to_string()),
+                    rule: Some(RuleKey {
+                        transport: "TCP".to_string(),
+                        external_port: 443,
+                    }),
+                },
+                user_id: "u-1".to_string(),
+                node_id: "n-1".to_string(),
+                addresses: Addresses::default(),
+            },
+            1,
+        );
+
+        let mut widened = bundle("gw-1", &["dev-A"]);
+        widened.port_rules = Some(vec![named_rule(
+            dto::RuleTransport::TcpUdp,
+            443,
+            "10.0.0.4",
+        )]);
+        let (ended_by_rule_change, newly_served) =
+            reconcile_endpoint_changes_serving(&table, std::slice::from_ref(&widened));
+        assert!(ended_by_rule_change.is_empty() && newly_served.is_empty());
+
+        let old = vec![widened];
+        let new = vec![bundle("gw-1", &[])];
+        let (reports, by_connection) =
+            reconcile_dropped_entitlements_by_connection(&table, &old, &new, 5);
+        assert_eq!(reports[0].flows_ended, 1);
+        let no_drops = std::collections::HashSet::new();
+        state.end_connections(5, |connection| {
+            observe_connection_end(connection, &new, &by_connection, None, &no_drops)
+        });
+        let end = state
+            .queued()
+            .iter()
+            .find(|e| e.kind == Kind::Ended)
+            .expect("the connection ended");
+        assert_eq!(end.observation, Some(Observation::EntitlementRemoved));
+        assert_eq!(
+            end.flows_ended,
+            Some(1),
+            "the flow is counted on the connection it opened"
+        );
+    }
+
+    /// TT-4064 review: a `port_not_open` flow that a rule added on this heartbeat starts serving is
+    /// established after this heartbeat's DNS refresh, so a host name new to this Connector is
+    /// reported with the address it resolved to. Starts from an empty cache.
+    #[tokio::test]
+    async fn run_heartbeat_establishes_a_newly_served_flow_with_the_address_its_new_host_resolved_to()
+     {
+        let agent_identity = crypto::generate_keypair();
+        let before = r#"[{"gateway_id":"gw-1","location":"Cape Town","hostname":"crm.example.com","access_mode":"SELECTED_USERS","endpoints":[],"port_rules":[{"transport":"TCP","external_port":443,"internal_host":"10.0.0.4","internal_port":443}],"entitlement_list":[{"user_id":"u-7","device_public_key":"dev-A"}]}]"#;
+        let added = r#"[{"gateway_id":"gw-1","location":"Cape Town","hostname":"crm.example.com","access_mode":"SELECTED_USERS","endpoints":[],"port_rules":[{"transport":"TCP","external_port":443,"internal_host":"10.0.0.4","internal_port":443},{"transport":"TCP","external_port":8081,"internal_host":"new-host.internal","internal_port":9000}],"entitlement_list":[{"user_id":"u-7","device_public_key":"dev-A"}]}]"#;
+
+        let registry_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/agents/10.0.0.5/permitted-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ip_address": "10.0.0.5",
+                "permitted_key": agent_identity.public_key_hex
+            })))
+            .mount(&registry_server)
+            .await;
+        let agent_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/connectors/heartbeat"))
+            .respond_with(accepting_heartbeat(&agent_identity, before))
+            .up_to_n_times(1)
+            .mount(&agent_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/connectors/heartbeat"))
+            .respond_with(accepting_heartbeat(&agent_identity, added))
+            .mount(&agent_server)
+            .await;
+
+        let config = config(registry_server.uri());
+        let http = reqwest::Client::new();
+        let registry_client = RegistryClient::new(http.clone(), config.registry_base_url.clone());
+        let heartbeat_client = HeartbeatClient::new(http);
+        let (agent_directory, _agents_json) = test_agent_directory(agent_server.uri()).await;
+        let policy_store = PolicyStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log = AuditLog::new(dir.path().join("audit.log"));
+        let gateway_end_queue =
+            gateway_end::GatewayEndQueue::load(dir.path().join("pending-gateway-end-reports.json"))
+                .await;
+        let events =
+            connection_events::ConnectionEvents::load(dir.path().join("connection-events.json"))
+                .await;
+        let tunnel_manager = Mutex::new(TunnelManager::new(
+            boringtun::x25519::StaticSecret::random_from_rng(rand_core::OsRng),
+        ));
+        let wg_socket = wg_socket().await;
+        let flow_table = std::sync::Mutex::new(FlowTable::new());
+        // Resolves the new host only; nothing is cached before the heartbeat that adds the rule.
+        let dns_cache = dns_cache::DnsCache::with_lookup(|host: String| async move {
+            match host.as_str() {
+                "new-host.internal" => Ok(vec![std::net::Ipv4Addr::new(172, 30, 72, 9)]),
+                _ => Err(std::io::Error::other("unknown host")),
+            }
+        });
+        assert_eq!(dns_cache.resolve("new-host.internal"), None);
+        let mut admission_pollers = admission_pollers();
+
+        macro_rules! heartbeat {
+            () => {
+                run_heartbeat(
+                    "pk-1",
+                    &agent_directory,
+                    &registry_client,
+                    &heartbeat_client,
+                    &policy_store,
+                    &audit_log,
+                    &tunnel_manager,
+                    &wg_socket,
+                    &flow_table,
+                    &dns_cache,
+                    &mut admission_pollers,
+                    &gateway_end_queue,
+                    Some(ConnectionEventsTurn {
+                        events: &events,
+                        carry: true,
+                    }),
+                )
+                .await
+                .unwrap()
+            };
+        }
+
+        heartbeat!();
+        // A flow to :8081, which no rule opens yet - its packets are dropped.
+        flow_table.lock().unwrap().admit_session_flow(
+            "n-1".to_string(),
+            40001,
+            Some(dialled_to(flow_table::Transport::Tcp, 8081)),
+            "gw-1".to_string(),
+            "flow-1".to_string(),
+            "dev-A".to_string(),
+            policy_store.current().unwrap().policy_bundles[0].rules(),
+            flow_table::FlowSession {
+                session_digest: None,
+                user_id: "u-7".to_string(),
+                assigned_vpn_ip: Some("10.8.0.2".to_string()),
+            },
+        );
+        heartbeat!(); // adds TCP 8081 -> new-host.internal:9000
+
+        let queued = events.batch(chrono::Utc::now().timestamp_millis()).events;
+        let established = queued
+            .iter()
+            .find(|e| e.kind == connection_events::Kind::Established)
+            .expect("the flow the new rule serves is established on this heartbeat");
+        assert_eq!(established.addresses.destination_port, Some(8081));
+        assert_eq!(
+            established.addresses.internal_host.as_deref(),
+            Some("new-host.internal")
+        );
+        assert_eq!(
+            established.addresses.internal_ip.as_deref(),
+            Some("172.30.72.9"),
+            "the address this heartbeat's refresh resolved the new name to"
+        );
+        assert_eq!(
+            established.addresses.assigned_vpn_ip.as_deref(),
+            Some("10.8.0.2")
+        );
     }
 }

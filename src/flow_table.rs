@@ -262,6 +262,12 @@ struct AdmittedFlow {
     /// device's tunnel address the node sent, so a rule added later can establish its connection.
     user_id: String,
     assigned_vpn_ip: Option<String>,
+    /// TT-4064 (spec §B.22 points 1 and 5): the connection this flow belongs to, fixed when it is
+    /// admitted or when a rule first serves it, as its connection was keyed then. Never worked out
+    /// again from the rules in force: a rule whose transport changed later (TCP to TCP+UDP, or
+    /// back) still serves the flow, but under another key, and the flow belongs to the connection
+    /// it opened, which a removal end must count it on.
+    connection: ServedBy,
 }
 
 /// The session side of an admitted flow (`FlowTable::admit_session_flow`): the digest of the
@@ -578,6 +584,7 @@ impl FlowTable {
             user_id,
             assigned_vpn_ip,
         } = session;
+        let connection = served_by(dialled, &rules);
         let key = FlowKey {
             node_id,
             port,
@@ -604,6 +611,7 @@ impl FlowTable {
                 flow_id,
                 device_public_key,
                 rules,
+                connection,
                 virtual_address: dialled.map(|dialled| dialled.gateway_address),
                 allocation: None,
                 served: None,
@@ -761,7 +769,7 @@ impl FlowTable {
                     key.clone(),
                     EvictedFlow {
                         session_digest: flow.session_digest.clone(),
-                        served_by: served_by(key.dialled, &flow.rules),
+                        served_by: flow.connection.clone(),
                     },
                 )
             })
@@ -807,13 +815,14 @@ impl FlowTable {
 
     /// `update_rules`, also returning the flows with their dialled identity that no single rule
     /// served until now and one serves from now on: a rule added for the port of a `port_not_open`
-    /// flow (TT-4064, spec §B.22 point 1). Their connection is established at this heartbeat.
+    /// flow (TT-4064, spec §B.22 point 1). Their connection is established at this heartbeat, keyed
+    /// by that rule, and each such flow now belongs to it.
     pub fn update_rules_serving(
         &mut self,
         gateway_id: &str,
         rules: &[PortRule],
     ) -> (Vec<RuleEndedFlow>, Vec<NewlyServedFlow>) {
-        let newly_served: Vec<NewlyServedFlow> = self
+        let newly_served: Vec<(FlowKey, NewlyServedFlow)> = self
             .flows
             .iter()
             .filter(|(_, flow)| flow.gateway_id == gateway_id)
@@ -825,21 +834,30 @@ impl FlowTable {
                 if served(&flow.rules).is_some() {
                     return None;
                 }
-                Some(NewlyServedFlow {
-                    gateway_id: flow.gateway_id.clone(),
-                    flow_id: flow.flow_id.clone(),
-                    node_id: key.node_id.clone(),
-                    device_public_key: flow.device_public_key.clone(),
-                    session: FlowSession {
-                        session_digest: flow.session_digest.clone(),
-                        user_id: flow.user_id.clone(),
-                        assigned_vpn_ip: flow.assigned_vpn_ip.clone(),
+                Some((
+                    key.clone(),
+                    NewlyServedFlow {
+                        gateway_id: flow.gateway_id.clone(),
+                        flow_id: flow.flow_id.clone(),
+                        node_id: key.node_id.clone(),
+                        device_public_key: flow.device_public_key.clone(),
+                        session: FlowSession {
+                            session_digest: flow.session_digest.clone(),
+                            user_id: flow.user_id.clone(),
+                            assigned_vpn_ip: flow.assigned_vpn_ip.clone(),
+                        },
+                        dialled,
+                        rule: served(rules)?,
                     },
-                    dialled,
-                    rule: served(rules)?,
-                })
+                ))
             })
             .collect();
+        for (key, served) in &newly_served {
+            if let Some(flow) = self.flows.get_mut(key) {
+                flow.connection = ServedBy::Rule(RuleKey::of(&served.rule));
+            }
+        }
+        let newly_served = newly_served.into_iter().map(|(_, served)| served).collect();
         (self.apply_rules(gateway_id, rules), newly_served)
     }
 
@@ -4485,5 +4503,84 @@ mod tests {
             ]
         );
         assert_eq!(table.flow_count(), 0);
+    }
+
+    /// TT-4064 review: a flow belongs to the connection it was admitted under. Widening its rule's
+    /// transport (TCP to TCP+UDP) or narrowing it (TCP+UDP to TCP) keeps serving the flow under
+    /// another rule key, and the eviction still names the connection the flow opened.
+    #[test]
+    fn an_eviction_names_the_connection_a_flow_was_admitted_under_after_its_rules_transport_changed()
+     {
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        let key = |transport: &str| {
+            ServedBy::Rule(RuleKey {
+                transport: transport.to_string(),
+                external_port: 443,
+            })
+        };
+        for (admitted_under, changed_to) in [
+            (RuleTransport::Tcp, RuleTransport::TcpUdp),
+            (RuleTransport::TcpUdp, RuleTransport::Tcp),
+        ] {
+            let mut table = FlowTable::new();
+            let expected = key(admitted_under.as_wire());
+            admit_for_session(
+                &mut table,
+                40001,
+                Some(dialled(Transport::Tcp, gateway, 443)),
+                vec![rule(admitted_under.clone(), 443, internal, 443)],
+                session("d1"),
+            );
+            let (ended, served) =
+                table.update_rules_serving("gw-1", &[rule(changed_to.clone(), 443, internal, 443)]);
+            assert!(
+                ended.is_empty(),
+                "the changed rule still serves the TCP flow"
+            );
+            assert!(
+                served.is_empty(),
+                "it was served before, so it is not newly served"
+            );
+
+            let evicted = table.evict_gateway_device_flows("gw-1", "dev-A");
+            assert_eq!(
+                evicted
+                    .iter()
+                    .map(|flow| flow.served_by.clone())
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "{admitted_under:?} changed to {changed_to:?}"
+            );
+        }
+    }
+
+    /// TT-4064 review: a flow a rule added later starts serving belongs to that rule's connection,
+    /// also after the rule's transport changes again.
+    #[test]
+    fn a_newly_served_flow_belongs_to_the_rule_that_first_served_it() {
+        let mut table = FlowTable::new();
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        admit_for_session(
+            &mut table,
+            40001,
+            Some(dialled(Transport::Tcp, gateway, 8081)),
+            vec![],
+            session("d1"),
+        );
+        let (_, served) =
+            table.update_rules_serving("gw-1", &[rule(RuleTransport::Tcp, 8081, internal, 9000)]);
+        assert_eq!(served.len(), 1);
+        table.update_rules_serving("gw-1", &[rule(RuleTransport::TcpUdp, 8081, internal, 9000)]);
+
+        let evicted = table.evict_gateway_device_flows("gw-1", "dev-A");
+        assert_eq!(
+            evicted[0].served_by,
+            ServedBy::Rule(RuleKey {
+                transport: "TCP".to_string(),
+                external_port: 8081,
+            })
+        );
     }
 }
