@@ -612,7 +612,8 @@ pub fn handle_name_not_found(
 }
 
 /// Writes `name_not_found_reported` (TT-4065, spec §B.22 point 9) for every `name_not_found`
-/// report not logged yet: the report id only, never the name or the device key. An id is
+/// report not logged yet: the report id only, never the name or the device key. Then writes
+/// `name_not_found_notes_dropped` with the count of notes dropped since, if any. An id is
 /// forgotten only once its entry is written; after a failed write the rest wait for the next call
 /// (every heartbeat makes one), and a stop in between can at worst log one report twice, never
 /// lose it (TT-4171 review).
@@ -637,6 +638,23 @@ pub async fn record_name_reports(
         }
     }
     events.name_reports_logged(&written);
+    // Notes dropped because every name window was open (§B.22 point 9): counted once written.
+    let dropped = events.unlogged_dropped_notes();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "name_not_found notes dropped - every name window was open"
+        );
+        match audit_log
+            .record(AuditEvent::NameNotFoundNotesDropped { count: dropped })
+            .await
+        {
+            Ok(()) => events.dropped_notes_logged(dropped),
+            Err(error) => {
+                tracing::error!(%error, "failed to write name_not_found_notes_dropped audit entry - kept for the next attempt");
+            }
+        }
+    }
 }
 
 /// TT-2250 (spec §B.22 point 3): an entitlement or lease refusal becomes a denied connection event.
@@ -2672,6 +2690,61 @@ mod tests {
             .map(|entry| entry["report_id"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(logged, ids, "each report logged once, in order");
+    }
+
+    /// TT-4171 review (spec §B.22 point 9): notes dropped because every name window was open are
+    /// counted in the local audit log once, after the report ids, and the count is kept until it is
+    /// written.
+    #[tokio::test]
+    async fn dropped_name_notes_are_counted_in_the_audit_log() {
+        use crate::connection_events::MAX_HELD_NAMES;
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..MAX_HELD_NAMES + 3 {
+            events.name_not_found(
+                "dev-A",
+                None,
+                &format!("n{i}.acme.internal"),
+                "acme.internal",
+                now,
+            );
+        }
+        assert_eq!(events.unlogged_dropped_notes(), 3);
+
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let broken = AuditLog::new(dir.path().join("blocker").join("audit.log"));
+        record_name_reports(&broken, &events).await;
+        assert_eq!(
+            events.unlogged_dropped_notes(),
+            3,
+            "kept after a failed write"
+        );
+
+        let path = dir.path().join("audit.log");
+        record_name_reports(&AuditLog::new(path.clone()), &events).await;
+        assert_eq!(events.unlogged_dropped_notes(), 0);
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let reported = entries
+            .iter()
+            .filter(|e| e["event"] == "name_not_found_reported")
+            .count();
+        assert_eq!(reported, MAX_HELD_NAMES);
+        let dropped: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e["event"] == "name_not_found_notes_dropped")
+            .collect();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["count"], 3);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("acme.internal")
+        );
     }
 
     /// TT-4065: a note that fails its signature, lacks a field, or carries an empty or over-long

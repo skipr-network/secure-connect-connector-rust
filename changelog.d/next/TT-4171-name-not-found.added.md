@@ -6,9 +6,10 @@ operator-action: deploy the Portal with TT-4167 before this Connector; an older 
   note's signature is checked as for an admission; a note that fails it is dropped without a report. No entitlement or
   lease is checked (TT-4065, TT-4171).
 - Repeats are collapsed like denials: one window per device key, name and session, with the same 10-minute quiet and
-  60-minute maximum, the first lookup sent at once and the repeats in one follow-up. At most 100 of these windows are
-  open at once, apart from the 1,000 denial windows; a new one beyond that closes the oldest of these early, never a
-  denial window. A restart closes them all.
+  60-minute maximum, the first lookup sent at once and the repeats in one follow-up. Up to 1,000 of these windows are
+  open at once, a pool apart from the 1,000 denial windows. When all are open, a note that would open another is
+  dropped without a report and counted in the local audit log (`name_not_found_notes_dropped`); no window is closed
+  early. A restart closes them all.
 - A full report queue drops these reports first, oldest first, then denials. A heartbeat sends them last: they take
   only the places the other reports leave, so a backlog of them never delays denials, establishments or ends.
 - The local audit log gets `name_not_found_reported` with the report id only, never the name or the device key. A

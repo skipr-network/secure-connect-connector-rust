@@ -58,10 +58,12 @@ pub const MAX_QUEUED: usize = 10_000;
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
-/// The most `name_not_found` windows held at once, apart from the denial windows; a new one beyond
-/// that closes the oldest of these early, never a denial window (§B.22 point 9). A device of any
-/// Enterprise can look up names under another's domains, so these must not crowd out denials.
-pub const MAX_HELD_NAMES: usize = 100;
+/// The most `name_not_found` windows held at once, a pool apart from the denial windows (§B.22
+/// point 9). When all are open, a note that would open another is dropped and counted for the
+/// local audit log: no window is closed early, so repeats stay collapsed and the Audit Trail does
+/// not flood, and these notes are the first dropped under load. A device of any Enterprise can
+/// look up names under another's domains, so these must not crowd out denials either.
+pub const MAX_HELD_NAMES: usize = 1_000;
 /// The longest `name` or `domain` a report carries: a DNS name in canonical form (§B.22 point 9).
 pub const MAX_NAME_LEN: usize = 253;
 /// A denial's window closes once no repeat has come for this long... (TT-2250 comment 71741).
@@ -442,6 +444,10 @@ pub struct State {
     /// Drops not yet written to the local audit log (`connection_events_dropped`).
     #[serde(default)]
     unlogged_drops: u64,
+    /// `name_not_found` notes dropped because every name window was open, not yet written to the
+    /// local audit log (`name_not_found_notes_dropped`, §B.22 point 9).
+    #[serde(default)]
+    unlogged_dropped_notes: u64,
     /// Ids of queued `name_not_found` reports not yet written to the local audit log
     /// (`name_not_found_reported`, §B.22 point 9). An id leaves only once its entry is written, so
     /// a failed write or a stop in between logs it later instead of never (TT-4171 review).
@@ -635,7 +641,9 @@ impl State {
 
     /// A verified `name_not_found` note (§B.22 point 9), collapsed like a denial: the first lookup
     /// of a device key, name and session queues its row at once and opens a window; a repeat
-    /// within the window only counts. Returns true when a row was queued, false for a repeat.
+    /// within the window only counts. When every name window is open and none is due, the note is
+    /// dropped and counted instead. Returns true when a row was queued, false for a repeat or a
+    /// dropped note.
     pub fn name_not_found(
         &mut self,
         device_public_key: &str,
@@ -666,17 +674,16 @@ impl State {
             self.mark(Change::Deferred);
             return false;
         }
-        // A limit of their own: closes the oldest name window, never a denial window.
+        // A pool of their own (§B.22 point 9): when every name window is open, those already due
+        // close first; if none is, this note is dropped and counted. An open window is never
+        // closed early, and a denial window is never touched.
         if self.held_names.len() >= MAX_HELD_NAMES {
-            let oldest = self
-                .held_names
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, held)| held.first_at)
-                .map(|(index, _)| index)
-                .expect("the name window list is full, so not empty");
-            let held = self.held_names.remove(oldest);
-            self.close_name_window(held, now_ms);
+            self.close_due_name_windows(now_ms);
+        }
+        if self.held_names.len() >= MAX_HELD_NAMES {
+            self.unlogged_dropped_notes += 1;
+            self.mark(Change::Deferred);
+            return false;
         }
         let first = ConnectionEvent {
             name: Some(name.to_string()),
@@ -709,16 +716,21 @@ impl State {
             .into_iter()
             .partition(|held| window_due(held.first_at, held.last_at, now_ms));
         self.held = kept;
-        let (due_names, kept_names): (Vec<HeldName>, Vec<HeldName>) =
-            std::mem::take(&mut self.held_names)
-                .into_iter()
-                .partition(|held| window_due(held.first_at, held.last_at, now_ms));
-        self.held_names = kept_names;
-        let closed = due.len() + due_names.len();
+        let closed = due.len();
         for held in due {
             self.close_window(held, now_ms);
         }
-        for held in due_names {
+        closed + self.close_due_name_windows(now_ms)
+    }
+
+    /// Closes every `name_not_found` window that is due. Returns how many closed.
+    fn close_due_name_windows(&mut self, now_ms: i64) -> usize {
+        let (due, kept): (Vec<HeldName>, Vec<HeldName>) = std::mem::take(&mut self.held_names)
+            .into_iter()
+            .partition(|held| window_due(held.first_at, held.last_at, now_ms));
+        self.held_names = kept;
+        let closed = due.len();
+        for held in due {
             self.close_name_window(held, now_ms);
         }
         closed
@@ -1249,6 +1261,14 @@ impl State {
         self.unlogged_name_reports.clone()
     }
 
+    /// The local audit log now counts `count` of the dropped notes.
+    fn dropped_notes_logged(&mut self, count: u64) {
+        if count > 0 {
+            self.unlogged_dropped_notes = self.unlogged_dropped_notes.saturating_sub(count);
+            self.mark(Change::Prompt);
+        }
+    }
+
     /// The local audit log now holds an entry for each of `ids`.
     fn name_reports_logged(&mut self, ids: &[String]) {
         let before = self.unlogged_name_reports.len();
@@ -1480,6 +1500,17 @@ impl ConnectionEvents {
     /// See [`State::name_reports_logged`].
     pub fn name_reports_logged(&self, ids: &[String]) {
         self.update(|state| state.name_reports_logged(ids));
+    }
+
+    /// The `name_not_found` notes dropped and not yet counted in the local audit log. Hold
+    /// [`ConnectionEvents::name_audit`] while writing them.
+    pub fn unlogged_dropped_notes(&self) -> u64 {
+        self.lock().state.unlogged_dropped_notes
+    }
+
+    /// See [`State::dropped_notes_logged`].
+    pub fn dropped_notes_logged(&self, count: u64) {
+        self.update(|state| state.dropped_notes_logged(count));
     }
 
     /// Held by the one writer of `name_not_found_reported` entries.
@@ -2345,8 +2376,12 @@ mod tests {
         assert_eq!(json["kind"], "name_not_found");
     }
 
+    /// TT-4171 review (spec §B.22 point 9): name windows are a pool of 1,000 of their own. When all
+    /// are open, a new note is dropped and counted, no open window closes early, and the denial
+    /// windows are never touched; repeats in the open windows still count, and a due window makes
+    /// room for a new one.
     #[test]
-    fn name_windows_have_their_own_limit_and_never_close_a_denial_window() {
+    fn a_full_name_window_pool_drops_new_notes_and_closes_no_window() {
         let mut state = State::default();
         for i in 0..MAX_HELD_DENIALS {
             state.denied("gw-1", &format!("dev-{i}"), None, "not_entitled", T0);
@@ -2360,44 +2395,64 @@ mod tests {
                 T0 + i as i64,
             );
         }
-        name(&mut state, "dev-X", None, "n0.acme.internal", T0 + 4_000); // a repeat in the oldest name window
-        assert_eq!(
-            (state.held.len(), state.held_names.len()),
-            (MAX_HELD_DENIALS, MAX_HELD_NAMES)
-        );
-        let before = state.queued().len();
-        assert!(name(
+        let queued = state.queued().len();
+        let windows = state.held_names.clone();
+
+        assert!(!name(
             &mut state,
             "dev-X",
             None,
             "new.acme.internal",
             T0 + 5_000
         ));
-        let added: Vec<&ConnectionEvent> = state.queued()[before..].iter().collect();
+        assert!(!name(
+            &mut state,
+            "dev-Y",
+            None,
+            "other.acme.internal",
+            T0 + 5_001
+        ));
         assert_eq!(
-            added.len(),
-            2,
-            "the oldest name window's follow-up row, then the new first row"
+            state.queued().len(),
+            queued,
+            "a dropped note queues nothing"
         );
+        assert_eq!(state.held_names, windows, "no window closed early");
         assert_eq!(
-            (added[0].name.as_deref(), added[0].count, added[0].first_at),
-            (Some("n0.acme.internal"), Some(1), Some(T0 + 4_000))
-        );
-        assert_eq!(added[1].name.as_deref(), Some("new.acme.internal"));
-        assert_eq!(
-            (state.held.len(), state.held_names.len()),
-            (MAX_HELD_DENIALS, MAX_HELD_NAMES),
+            state.held.len(),
+            MAX_HELD_DENIALS,
             "every denial window stays open"
         );
-        // And the other way round: a new denial beyond its limit closes a denial window only.
-        state.denied("gw-1", "dev-new", None, "not_entitled", T0 + 6_000);
-        assert_eq!(state.held_names.len(), MAX_HELD_NAMES);
+        assert_eq!(state.unlogged_dropped_notes, 2);
+
+        // A repeat in an open window still counts.
+        assert!(!name(
+            &mut state,
+            "dev-X",
+            None,
+            "n0.acme.internal",
+            T0 + 5_002
+        ));
+        assert_eq!(state.held_names[0].repeats, 1);
+        assert_eq!(state.unlogged_dropped_notes, 2);
+
+        // Once windows are due they close and make room: the note opens a window again.
+        let later = T0 + 5_002 + DENIAL_QUIET_MS;
+        assert!(name(&mut state, "dev-X", None, "new.acme.internal", later));
+        assert_eq!(
+            state.queued().last().unwrap().name.as_deref(),
+            Some("new.acme.internal")
+        );
         assert!(
             state
-                .held_names
+                .queued()
                 .iter()
-                .any(|h| h.name == "n1.acme.internal")
+                .any(|e| e.repeat_of.is_some() && e.name.as_deref() == Some("n0.acme.internal")),
+            "the due window closed with its follow-up"
         );
+
+        state.dropped_notes_logged(2);
+        assert_eq!(state.unlogged_dropped_notes, 0);
     }
 
     #[test]
@@ -2430,7 +2485,13 @@ mod tests {
                 &format!("n{i}.acme.internal"),
                 T0 + i as i64,
             );
+            // Keeps the name window pool from filling: its windows close without repeats, so
+            // without a follow-up, and a full pool would drop new notes instead of queueing them.
+            if i % 900 == 899 {
+                state.close_due_windows(T0 + DENIAL_MAX_MS + i as i64);
+            }
         }
+        assert_eq!(state.unlogged_dropped_notes, 0);
         assert_eq!((state.queued().len(), state.lost_count()), (MAX_QUEUED, 0));
         let oldest_name = state.queued()[2].report_id.clone();
         name(
