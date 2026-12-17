@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use crate::connection_events::RuleKey;
 #[cfg(test)]
 use crate::dto::PolicyBundleEndpoint;
 use crate::dto::{PortRule, RuleTransport};
@@ -96,6 +97,14 @@ impl Transport {
             "tcp" => Some(Self::Tcp),
             "udp" => Some(Self::Udp),
             _ => None,
+        }
+    }
+
+    /// As a connection event names it (spec §B.22 point 5).
+    pub fn as_report_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
         }
     }
 
@@ -249,6 +258,57 @@ struct AdmittedFlow {
     /// TT-3770 (spec §B.9 point 1): the digest of the session token its admission's signed data
     /// carried, `None` when it carried none. A snapshot that no longer holds it ends the flow.
     session_digest: Option<String>,
+    /// TT-4064 (spec §B.22 point 1): the user of the entitlement row that admitted it and the
+    /// device's tunnel address the node sent, so a rule added later can establish its connection.
+    user_id: String,
+    assigned_vpn_ip: Option<String>,
+    /// TT-4064 (spec §B.22 points 1 and 5): the connection this flow belongs to, fixed when it is
+    /// admitted or when a rule first serves it, as its connection was keyed then. Never worked out
+    /// again from the rules in force: a rule whose transport changed later (TCP to TCP+UDP, or
+    /// back) still serves the flow, but under another key, and the flow belongs to the connection
+    /// it opened, which a removal end must count it on.
+    connection: ServedBy,
+}
+
+/// The session side of an admitted flow (`FlowTable::admit_session_flow`): the digest of the
+/// session token its signed data carried (TT-3770), the user of the entitlement row that admitted
+/// it and the tunnel address the node reported for the device (TT-4064).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowSession {
+    pub session_digest: Option<String>,
+    pub user_id: String,
+    pub assigned_vpn_ip: Option<String>,
+}
+
+/// Which connection of its device and gateway an admitted flow belongs to (spec §B.22 point 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServedBy {
+    /// A flow without the dialled identity: its connection is per gateway.
+    NoDialledIdentity,
+    /// The one port rule serving its transport and dialled port: its connection is per rule.
+    Rule(RuleKey),
+    /// No single rule serves it (a `port_not_open` flow): it belongs to no connection.
+    NoRule,
+}
+
+/// A flow `FlowTable::evict_gateway_device_flows` removed, with the connection it belonged to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedFlow {
+    pub session_digest: Option<String>,
+    pub served_by: ServedBy,
+}
+
+/// An admitted flow no port rule served until a heartbeat's rules, which one serves now
+/// (`FlowTable::update_rules_serving`, spec §B.22 point 1): its connection is established then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewlyServedFlow {
+    pub gateway_id: String,
+    pub flow_id: String,
+    pub node_id: String,
+    pub device_public_key: String,
+    pub session: FlowSession,
+    pub dialled: Dialled,
+    pub rule: PortRule,
 }
 
 /// A flow `FlowTable::end_flows_without_live_session` ended because its session's lease ended
@@ -502,11 +562,11 @@ impl FlowTable {
             flow_id,
             device_public_key,
             rules,
-            None,
+            FlowSession::default(),
         );
     }
 
-    /// `admit_flow`, remembering the digest of the session token the admission carried (TT-3770).
+    /// `admit_flow`, remembering the session the admission belongs to (TT-3770, TT-4064).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_session_flow(
         &mut self,
@@ -517,8 +577,14 @@ impl FlowTable {
         flow_id: String,
         device_public_key: String,
         rules: Vec<PortRule>,
-        session_digest: Option<String>,
+        session: FlowSession,
     ) {
+        let FlowSession {
+            session_digest,
+            user_id,
+            assigned_vpn_ip,
+        } = session;
+        let connection = served_by(dialled, &rules);
         let key = FlowKey {
             node_id,
             port,
@@ -545,10 +611,13 @@ impl FlowTable {
                 flow_id,
                 device_public_key,
                 rules,
+                connection,
                 virtual_address: dialled.map(|dialled| dialled.gateway_address),
                 allocation: None,
                 served: None,
                 session_digest,
+                user_id,
+                assigned_vpn_ip,
             },
         );
     }
@@ -676,10 +745,42 @@ impl FlowTable {
     /// branch on it, since "nothing to evict" (the device already
     /// disconnected, or reconciled on a previous heartbeat) is a normal,
     /// expected outcome, not a failure.
+    #[cfg(test)]
     pub fn evict_gateway_device(&mut self, gateway_id: &str, device_public_key: &str) -> usize {
-        self.remove_flows_where(|_, flow| {
-            flow.gateway_id == gateway_id && flow.device_public_key == device_public_key
-        })
+        self.evict_gateway_device_flows(gateway_id, device_public_key)
+            .len()
+    }
+
+    /// `evict_gateway_device`, returning each removed flow with the connection it belonged to, so
+    /// each connection's end can count the flows it closed (spec §B.22 point 5, TT-4064).
+    pub fn evict_gateway_device_flows(
+        &mut self,
+        gateway_id: &str,
+        device_public_key: &str,
+    ) -> Vec<EvictedFlow> {
+        let evicted: Vec<(FlowKey, EvictedFlow)> = self
+            .flows
+            .iter()
+            .filter(|(_, flow)| {
+                flow.gateway_id == gateway_id && flow.device_public_key == device_public_key
+            })
+            .map(|(key, flow)| {
+                (
+                    key.clone(),
+                    EvictedFlow {
+                        session_digest: flow.session_digest.clone(),
+                        served_by: flow.connection.clone(),
+                    },
+                )
+            })
+            .collect();
+        evicted
+            .into_iter()
+            .map(|(key, flow)| {
+                self.remove_flow(&key);
+                flow
+            })
+            .collect()
     }
 
     /// Refreshes every currently-admitted flow's remembered port rules (its endpoints before TT-2514)
@@ -707,7 +808,60 @@ impl FlowTable {
     /// served - admitted for a port or transport the gateway does not open, its packets dropped - is
     /// not ended here and is not reported as a rule change; it stays until it is released, as before
     /// TT-3449, and a rule added later for its port serves it.
+    #[cfg(test)]
     pub fn update_rules(&mut self, gateway_id: &str, rules: &[PortRule]) -> Vec<RuleEndedFlow> {
+        self.update_rules_serving(gateway_id, rules).0
+    }
+
+    /// `update_rules`, also returning the flows with their dialled identity that no single rule
+    /// served until now and one serves from now on: a rule added for the port of a `port_not_open`
+    /// flow (TT-4064, spec §B.22 point 1). Their connection is established at this heartbeat, keyed
+    /// by that rule, and each such flow now belongs to it.
+    pub fn update_rules_serving(
+        &mut self,
+        gateway_id: &str,
+        rules: &[PortRule],
+    ) -> (Vec<RuleEndedFlow>, Vec<NewlyServedFlow>) {
+        let newly_served: Vec<(FlowKey, NewlyServedFlow)> = self
+            .flows
+            .iter()
+            .filter(|(_, flow)| flow.gateway_id == gateway_id)
+            .filter_map(|(key, flow)| {
+                let dialled = key.dialled?;
+                let served = |rules: &[PortRule]| {
+                    matching_rule(rules, Some(dialled.transport), dialled.destination_port).cloned()
+                };
+                if served(&flow.rules).is_some() {
+                    return None;
+                }
+                Some((
+                    key.clone(),
+                    NewlyServedFlow {
+                        gateway_id: flow.gateway_id.clone(),
+                        flow_id: flow.flow_id.clone(),
+                        node_id: key.node_id.clone(),
+                        device_public_key: flow.device_public_key.clone(),
+                        session: FlowSession {
+                            session_digest: flow.session_digest.clone(),
+                            user_id: flow.user_id.clone(),
+                            assigned_vpn_ip: flow.assigned_vpn_ip.clone(),
+                        },
+                        dialled,
+                        rule: served(rules)?,
+                    },
+                ))
+            })
+            .collect();
+        for (key, served) in &newly_served {
+            if let Some(flow) = self.flows.get_mut(key) {
+                flow.connection = ServedBy::Rule(RuleKey::of(&served.rule));
+            }
+        }
+        let newly_served = newly_served.into_iter().map(|(_, served)| served).collect();
+        (self.apply_rules(gateway_id, rules), newly_served)
+    }
+
+    fn apply_rules(&mut self, gateway_id: &str, rules: &[PortRule]) -> Vec<RuleEndedFlow> {
         self.gateway_rules
             .insert(gateway_id.to_string(), rules.to_vec());
         let ended_keys: Vec<FlowKey> = self
@@ -1432,6 +1586,28 @@ pub fn matching_rule(
     match (matching.next(), matching.next()) {
         (Some(rule), None) => Some(rule),
         _ => None,
+    }
+}
+
+/// Whether any rule opens `transport` to `destination_port` - one rule or, against the Portal's
+/// own validation, more than one. A flow none opens is `port_not_open` (spec §B.22 point 3); one more
+/// than one opens is ambiguous, refused at forwarding and reported as neither.
+pub fn any_rule_opens(rules: &[PortRule], transport: Transport, destination_port: u16) -> bool {
+    rules.iter().any(|rule| {
+        rule.external_port == destination_port && rule_opens(&rule.transport, Some(transport))
+    })
+}
+
+/// The connection a flow with `dialled` belongs to under `rules` (spec §B.22 point 1).
+fn served_by(dialled: Option<Dialled>, rules: &[PortRule]) -> ServedBy {
+    match dialled {
+        None => ServedBy::NoDialledIdentity,
+        Some(dialled) => {
+            match matching_rule(rules, Some(dialled.transport), dialled.destination_port) {
+                Some(rule) => ServedBy::Rule(RuleKey::of(rule)),
+                None => ServedBy::NoRule,
+            }
+        }
     }
 }
 
@@ -4130,7 +4306,10 @@ mod tests {
                 flow_id.to_string(),
                 key.to_string(),
                 vec![],
-                digest.map(ToString::to_string),
+                FlowSession {
+                    session_digest: digest.map(ToString::to_string),
+                    ..FlowSession::default()
+                },
             );
         }
 
@@ -4155,5 +4334,253 @@ mod tests {
         assert_eq!(table.gateway_for("n-1", 40001), Some("gw-1"));
         assert!(table.gateway_for("n-1", 40002).is_none());
         assert!(table.gateway_for("n-1", 40003).is_none());
+    }
+
+    // --- TT-4064: connections per port rule ---
+
+    fn admit_for_session(
+        table: &mut FlowTable,
+        port: u16,
+        dialled: Option<Dialled>,
+        rules: Vec<PortRule>,
+        session: FlowSession,
+    ) {
+        table.admit_session_flow(
+            "n-1".to_string(),
+            port,
+            dialled,
+            "gw-1".to_string(),
+            format!("flow-{port}"),
+            "dev-A".to_string(),
+            rules,
+            session,
+        );
+    }
+
+    fn session(digest: &str) -> FlowSession {
+        FlowSession {
+            session_digest: Some(digest.to_string()),
+            user_id: "u-1".to_string(),
+            assigned_vpn_ip: Some("10.20.14.37".to_string()),
+        }
+    }
+
+    /// TT-4064 (spec §B.22 point 1): a rule added for the dialled port of a flow no rule served
+    /// reports that flow, with its session, once - the heartbeat establishes its connection then. A
+    /// flow a rule already served, or one from a node without the dialled identity, is not reported.
+    #[test]
+    fn a_rule_added_for_a_flows_port_reports_the_flow_as_newly_served() {
+        let mut table = FlowTable::new();
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        let tcp_443 = rule(RuleTransport::Tcp, 443, internal, 443);
+        let tcp_8081 = rule(RuleTransport::Tcp, 8081, internal, 9000);
+        admit_for_session(
+            &mut table,
+            40001,
+            Some(dialled(Transport::Tcp, gateway, 8081)),
+            vec![tcp_443.clone()],
+            session("d1"),
+        );
+        admit_for_session(
+            &mut table,
+            40002,
+            Some(dialled(Transport::Tcp, gateway, 443)),
+            vec![tcp_443.clone()],
+            session("d1"),
+        );
+        admit_for_session(
+            &mut table,
+            40003,
+            None,
+            vec![tcp_443.clone()],
+            session("d1"),
+        );
+
+        let (ended, served) =
+            table.update_rules_serving("gw-1", &[tcp_443.clone(), tcp_8081.clone()]);
+        assert!(ended.is_empty());
+        assert_eq!(
+            served,
+            vec![NewlyServedFlow {
+                gateway_id: "gw-1".to_string(),
+                flow_id: "flow-40001".to_string(),
+                node_id: "n-1".to_string(),
+                device_public_key: "dev-A".to_string(),
+                session: session("d1"),
+                dialled: dialled(Transport::Tcp, gateway, 8081),
+                rule: tcp_8081.clone(),
+            }]
+        );
+        let (_, again) = table.update_rules_serving("gw-1", &[tcp_443, tcp_8081]);
+        assert!(
+            again.is_empty(),
+            "reported once, on the heartbeat that added the rule"
+        );
+    }
+
+    /// A rule for another transport on that port does not serve it: still nothing to report.
+    #[test]
+    fn a_rule_for_another_transport_does_not_serve_a_port_not_open_flow() {
+        let mut table = FlowTable::new();
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        admit_for_session(
+            &mut table,
+            40001,
+            Some(dialled(Transport::Tcp, Ipv4Addr::new(10, 99, 0, 3), 8081)),
+            vec![],
+            session("d1"),
+        );
+        let (_, served) =
+            table.update_rules_serving("gw-1", &[rule(RuleTransport::Udp, 8081, internal, 8081)]);
+        assert!(served.is_empty());
+    }
+
+    /// TT-4064 (spec §B.22 point 5): an eviction names, per flow, the connection it belonged to -
+    /// its session and the rule serving it, per gateway without the dialled identity, or none when
+    /// no rule served it.
+    #[test]
+    fn an_eviction_names_the_connection_of_each_flow() {
+        let mut table = FlowTable::new();
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        let rules = vec![
+            rule(RuleTransport::TcpUdp, 53, internal, 53),
+            rule(RuleTransport::Tcp, 443, internal, 443),
+        ];
+        admit_for_session(
+            &mut table,
+            40001,
+            Some(dialled(Transport::Tcp, gateway, 53)),
+            rules.clone(),
+            session("d1"),
+        );
+        admit_for_session(
+            &mut table,
+            40002,
+            Some(dialled(Transport::Udp, gateway, 53)),
+            rules.clone(),
+            session("d1"),
+        );
+        admit_for_session(
+            &mut table,
+            40003,
+            Some(dialled(Transport::Tcp, gateway, 443)),
+            rules.clone(),
+            session("d2"),
+        );
+        admit_for_session(
+            &mut table,
+            40004,
+            Some(dialled(Transport::Tcp, gateway, 9999)),
+            rules.clone(),
+            session("d1"),
+        );
+        admit_for_session(&mut table, 40005, None, rules, session("d1"));
+
+        let mut evicted: Vec<(Option<String>, ServedBy)> = table
+            .evict_gateway_device_flows("gw-1", "dev-A")
+            .into_iter()
+            .map(|flow| (flow.session_digest, flow.served_by))
+            .collect();
+        evicted.sort_by_key(|(digest, served_by)| format!("{digest:?}{served_by:?}"));
+        let key = |transport: &str, external_port| {
+            ServedBy::Rule(RuleKey {
+                transport: transport.to_string(),
+                external_port,
+            })
+        };
+        let d1 = Some("d1".to_string());
+        let d2 = Some("d2".to_string());
+        assert_eq!(
+            evicted,
+            vec![
+                (d1.clone(), ServedBy::NoDialledIdentity),
+                (d1.clone(), ServedBy::NoRule),
+                (d1.clone(), key("TCP_UDP", 53)),
+                (d1, key("TCP_UDP", 53)),
+                (d2, key("TCP", 443)),
+            ]
+        );
+        assert_eq!(table.flow_count(), 0);
+    }
+
+    /// TT-4064 review: a flow belongs to the connection it was admitted under. Widening its rule's
+    /// transport (TCP to TCP+UDP) or narrowing it (TCP+UDP to TCP) keeps serving the flow under
+    /// another rule key, and the eviction still names the connection the flow opened.
+    #[test]
+    fn an_eviction_names_the_connection_a_flow_was_admitted_under_after_its_rules_transport_changed()
+     {
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        let key = |transport: &str| {
+            ServedBy::Rule(RuleKey {
+                transport: transport.to_string(),
+                external_port: 443,
+            })
+        };
+        for (admitted_under, changed_to) in [
+            (RuleTransport::Tcp, RuleTransport::TcpUdp),
+            (RuleTransport::TcpUdp, RuleTransport::Tcp),
+        ] {
+            let mut table = FlowTable::new();
+            let expected = key(admitted_under.as_wire());
+            admit_for_session(
+                &mut table,
+                40001,
+                Some(dialled(Transport::Tcp, gateway, 443)),
+                vec![rule(admitted_under.clone(), 443, internal, 443)],
+                session("d1"),
+            );
+            let (ended, served) =
+                table.update_rules_serving("gw-1", &[rule(changed_to.clone(), 443, internal, 443)]);
+            assert!(
+                ended.is_empty(),
+                "the changed rule still serves the TCP flow"
+            );
+            assert!(
+                served.is_empty(),
+                "it was served before, so it is not newly served"
+            );
+
+            let evicted = table.evict_gateway_device_flows("gw-1", "dev-A");
+            assert_eq!(
+                evicted
+                    .iter()
+                    .map(|flow| flow.served_by.clone())
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "{admitted_under:?} changed to {changed_to:?}"
+            );
+        }
+    }
+
+    /// TT-4064 review: a flow a rule added later starts serving belongs to that rule's connection,
+    /// also after the rule's transport changes again.
+    #[test]
+    fn a_newly_served_flow_belongs_to_the_rule_that_first_served_it() {
+        let mut table = FlowTable::new();
+        let gateway = Ipv4Addr::new(10, 99, 0, 3);
+        let internal = Ipv4Addr::new(10, 0, 0, 5);
+        admit_for_session(
+            &mut table,
+            40001,
+            Some(dialled(Transport::Tcp, gateway, 8081)),
+            vec![],
+            session("d1"),
+        );
+        let (_, served) =
+            table.update_rules_serving("gw-1", &[rule(RuleTransport::Tcp, 8081, internal, 9000)]);
+        assert_eq!(served.len(), 1);
+        table.update_rules_serving("gw-1", &[rule(RuleTransport::TcpUdp, 8081, internal, 9000)]);
+
+        let evicted = table.evict_gateway_device_flows("gw-1", "dev-A");
+        assert_eq!(
+            evicted[0].served_by,
+            ServedBy::Rule(RuleKey {
+                transport: "TCP".to_string(),
+                external_port: 8081,
+            })
+        );
     }
 }

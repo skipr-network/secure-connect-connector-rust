@@ -1,13 +1,15 @@
 //! Private Gateway connection events (TT-2250, spec §B.22). The Connector reports one fact per
-//! connection - one device's admitted access to one Private Gateway within one session - so the
-//! Enterprise sees it in its Audit Trail and SIEM: `established` when the first flow of the
-//! connection is admitted, `ended` when the Connector observes the access end, and `denied` at
-//! once on the first refusal of a device, gateway and reason, with one follow-up row for
-//! its repeats when the window closes (TT-2250 comment 71741). DNS lookups,
-//! requests, packets and bytes create nothing, and no periodic message is added: the events ride
-//! the existing heartbeat. The one exception is `name_not_found` (TT-4065, §B.22 point 9): a
-//! device looked up an undefined name under the Enterprise's own domains, which the node tells
-//! the Connector over the long poll; it is collapsed like a denial, in windows of its own.
+//! connection - one device's admitted access to one service (port rule) of one Private Gateway
+//! within one session (TT-4064) - so the Enterprise sees it in its Audit Trail and SIEM:
+//! `established` when the first flow of the connection is admitted, with the addresses of that
+//! flow, `ended` when the Connector observes the access end, and `denied` at once on the first
+//! refusal of a device, gateway and reason, with one follow-up row for its repeats when the window
+//! closes (TT-2250 comment 71741). An admitted flow to a port no rule opens is a `port_not_open`
+//! denial, never an establishment. DNS lookups, requests, packets and bytes create nothing, and no
+//! periodic message is added: the events ride the existing heartbeat. The one exception is
+//! `name_not_found` (TT-4065, §B.22 point 9): a device looked up an undefined name under the
+//! Enterprise's own domains, which the node tells the Connector over the long poll; it is
+//! collapsed like a denial, in windows of its own.
 //!
 //! Everything lives in one state file next to the local audit log - the open connections, the
 //! queued reports, the held denial and name windows and the lost counter - written whole to a
@@ -31,15 +33,25 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::warn;
 
+use crate::dto::PortRule;
+use crate::flow_table::Dialled;
 use crate::gateway_end::new_report_id;
+
+/// The denial reason of an admitted flow whose transport and dialled port no port rule of its
+/// gateway opens (§B.22 point 3, TT-4064). The flow is still admitted and its packets dropped; only
+/// the report is new.
+pub const REASON_PORT_NOT_OPEN: &str = "port_not_open";
 
 /// How long a report waits for the Portal before it is dropped and counted as lost (§B.22 point 5).
 pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The most reports the queue holds; over it, `name_not_found` reports go first, then denials,
 /// then the oldest establishment with its end (§B.22 points 5 and 9).
 pub const MAX_QUEUED: usize = 10_000;
-/// The most connection events one heartbeat carries (§B.22 point 5): about 84 KB, which with the
-/// unresolved-host list keeps the request under the Agent's 256 KiB heartbeat body limit.
+/// The most connection events one heartbeat carries (§B.22 point 5). An established report with
+/// its addresses at their longest (two 253-character names, an IPv6 tunnel address) is about 1,100
+/// bytes, so 200 come to about 216 KiB; the heartbeat takes only as many from the front of the batch as keep the whole
+/// request, the unresolved-host list included, within `dto::HEARTBEAT_BODY_BUDGET_BYTES`
+/// (`main::connection_events_within_body_limit`), and the rest wait for the next heartbeat.
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
@@ -115,6 +127,104 @@ impl Observation {
     }
 }
 
+/// The port rule a connection is keyed by (§B.22 point 1, TT-4064): the rule's transport as the
+/// bundle names it (`TCP`, `UDP` or `TCP_UDP`) and its external port. A TCP+UDP rule is one
+/// service, so its TCP and UDP flows share one connection; a TCP rule and a UDP rule on the same
+/// port are two.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RuleKey {
+    pub transport: String,
+    pub external_port: u16,
+}
+
+impl RuleKey {
+    pub fn of(rule: &PortRule) -> Self {
+        Self {
+            transport: rule.transport.as_wire().to_string(),
+            external_port: rule.external_port,
+        }
+    }
+}
+
+/// What a connection is keyed by (§B.22 point 1). `rule` is `None` for a flow from a node that sends
+/// no dialled identity (§B.8, Compatibility): no rule is matched for it, and its connection is keyed
+/// by session, device key and gateway, as before connections were per port rule.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectionKey {
+    pub gateway_id: String,
+    pub device_public_key: String,
+    pub session_digest: Option<String>,
+    pub rule: Option<RuleKey>,
+}
+
+/// The addresses of a connection's first flow, or of a `port_not_open` denial's first refusal
+/// (§B.22 point 5, TT-4064). Each is left out when it is not known: a node that predates the
+/// dialled identity sends no transport or port, so no rule and no internal address is known for its
+/// flow, and one that predates `assigned_vpn_ip` sends none.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Addresses {
+    /// The gateway's hostname in the policy bundle that admitted the flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_hostname: Option<String>,
+    /// The flow's transport, `TCP` or `UDP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// The port the user dialled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_port: Option<u16>,
+    /// The matching port rule's internal host, as configured: an address or a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_port: Option<u16>,
+    /// When `internal_host` is a name: the address the DNS cache held for it when the flow was
+    /// admitted. Read from the cache, never looked up here (connector decision
+    /// no-lookup-in-the-packet-path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_ip: Option<String>,
+    /// The tunnel address the node's connection tracking reports as the flow's source: the address
+    /// SecureConnect assigned to the device for its session (§B.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_vpn_ip: Option<String>,
+}
+
+impl Addresses {
+    /// The addresses of an admitted flow: `dialled` is what the node said the user dialled, `rule`
+    /// the one port rule that serves it, `internal_ip` the cached address of its internal host.
+    pub fn of_flow(
+        gateway_hostname: &str,
+        dialled: Option<Dialled>,
+        rule: Option<&PortRule>,
+        internal_ip: Option<std::net::Ipv4Addr>,
+        assigned_vpn_ip: Option<String>,
+    ) -> Self {
+        let host_is_a_name =
+            |rule: &PortRule| rule.internal_host.parse::<std::net::IpAddr>().is_err();
+        Self {
+            gateway_hostname: Some(gateway_hostname.to_string()),
+            transport: dialled.map(|dialled| dialled.transport.as_report_str().to_string()),
+            destination_port: dialled.map(|dialled| dialled.destination_port),
+            internal_host: rule.map(|rule| rule.internal_host.clone()),
+            internal_port: rule.map(|rule| rule.internal_port),
+            internal_ip: rule
+                .filter(|rule| host_is_a_name(rule))
+                .and(internal_ip)
+                .map(|ip| ip.to_string()),
+            assigned_vpn_ip,
+        }
+    }
+}
+
+/// One admitted flow, as its connection sees it (§B.22 points 1 and 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionFlow {
+    pub key: ConnectionKey,
+    /// From the entitlement row that admitted it, never from the caller.
+    pub user_id: String,
+    pub node_id: String,
+    pub addresses: Addresses,
+}
+
 /// One report on the heartbeat (`connection_events`, §B.22 point 5). Identifiers and a technical
 /// outcome only: names and snapshots are the Portal's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +267,10 @@ pub struct ConnectionEvent {
     /// On a follow-up row: the `report_id` of the window's first row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_of: Option<String>,
+    /// On an establishment, the addresses of the connection's first flow; on a `port_not_open`
+    /// denial and its follow-up, those of the window's first refusal (TT-4064). Empty otherwise.
+    #[serde(flatten)]
+    pub addresses: Addresses,
     /// For `name_not_found`: the name looked up, in canonical form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -209,6 +323,32 @@ pub struct OpenConnection {
     pub node_id: String,
     pub established_at: i64,
     establishment: Establishment,
+    /// The port rule it is keyed by; `None` for a flow without the dialled identity, and in a
+    /// connection saved before connections were per port rule (ended at start anyway).
+    #[serde(default)]
+    pub rule: Option<RuleKey>,
+    /// The addresses of its first flow (§B.22 point 1). A later change of the rule's internal
+    /// address does not change them.
+    #[serde(default)]
+    pub addresses: Addresses,
+}
+
+impl OpenConnection {
+    pub fn key(&self) -> ConnectionKey {
+        ConnectionKey {
+            gateway_id: self.gateway_id.clone(),
+            device_public_key: self.device_public_key.clone(),
+            session_digest: self.session_digest.clone(),
+            rule: self.rule.clone(),
+        }
+    }
+
+    fn has_key(&self, key: &ConnectionKey) -> bool {
+        self.gateway_id == key.gateway_id
+            && self.device_public_key == key.device_public_key
+            && self.session_digest == key.session_digest
+            && self.rule == key.rule
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +357,10 @@ struct HeldDenial {
     device_public_key: String,
     session_digest: Option<String>,
     reason: String,
+    /// For `port_not_open`, the addresses of the window's first refusal; its transport and dialled
+    /// port are part of the window's key (§B.22 point 3). Empty for every other reason.
+    #[serde(default)]
+    addresses: Addresses,
     /// The window's first row, already queued.
     first_report_id: String,
     /// The first refusal: the 60-minute cap counts from it.
@@ -329,51 +473,43 @@ impl State {
         self.lost.as_ref().map_or(0, |lost| lost.count)
     }
 
-    /// A flow of this key was admitted and entered in the flow table. Opens a connection, and
-    /// queues its establishment, when none of this key is open; otherwise only remembers the node.
-    /// Returns the new connection's id.
-    #[allow(clippy::too_many_arguments)]
-    pub fn flow_admitted(
-        &mut self,
-        gateway_id: &str,
-        device_public_key: &str,
-        session_digest: Option<&str>,
-        user_id: &str,
-        node_id: &str,
-        now_ms: i64,
-    ) -> Option<String> {
-        if let Some(open) = self.open.iter_mut().find(|c| {
-            c.gateway_id == gateway_id
-                && c.device_public_key == device_public_key
-                && c.session_digest.as_deref() == session_digest
-        }) {
-            if open.node_id != node_id {
-                open.node_id = node_id.to_string();
+    /// A flow of this connection key was admitted and entered in the flow table, served by its port
+    /// rule (or without the dialled identity, by no rule). Opens a connection, and queues its
+    /// establishment with the flow's addresses, when none of this key is open; otherwise only
+    /// remembers the node. Returns the new connection's id.
+    pub fn flow_admitted(&mut self, flow: &ConnectionFlow, now_ms: i64) -> Option<String> {
+        if let Some(open) = self.open.iter_mut().find(|c| c.has_key(&flow.key)) {
+            if open.node_id != flow.node_id {
+                open.node_id = flow.node_id.clone();
                 self.mark(Change::Deferred);
             }
             return None;
         }
+        let key = &flow.key;
         let connection_id = new_report_id();
         self.open.push(OpenConnection {
             connection_id: connection_id.clone(),
-            gateway_id: gateway_id.to_string(),
-            device_public_key: device_public_key.to_string(),
-            session_digest: session_digest.map(str::to_string),
-            user_id: user_id.to_string(),
-            node_id: node_id.to_string(),
+            gateway_id: key.gateway_id.clone(),
+            device_public_key: key.device_public_key.clone(),
+            session_digest: key.session_digest.clone(),
+            user_id: flow.user_id.clone(),
+            node_id: flow.node_id.clone(),
             established_at: now_ms,
             establishment: Establishment::Pending,
+            rule: key.rule.clone(),
+            addresses: flow.addresses.clone(),
         });
         self.push(
             ConnectionEvent {
                 connection_id: Some(connection_id.clone()),
-                user_id: Some(user_id.to_string()),
+                user_id: Some(flow.user_id.clone()),
                 at: Some(now_ms),
+                addresses: flow.addresses.clone(),
                 ..event(
                     Kind::Established,
-                    gateway_id,
-                    device_public_key,
-                    session_digest,
+                    &key.gateway_id,
+                    &key.device_public_key,
+                    key.session_digest.as_deref(),
                 )
             },
             now_ms,
@@ -392,23 +528,65 @@ impl State {
         reason: &str,
         now_ms: i64,
     ) -> bool {
-        // One window per device, gateway and reason (TT-2250 "Collect repeated denials"); the
-        // session is reported but does not split the window. A window already due closes first, so
-        // this refusal opens a new one and is queued at once.
-        if let Some(index) = self.held.iter().position(|h| {
+        self.deny(
+            gateway_id,
+            device_public_key,
+            session_digest,
+            reason,
+            Addresses::default(),
+            now_ms,
+        )
+    }
+
+    /// An admitted flow whose transport and dialled port no port rule of its gateway opens
+    /// (§B.22 points 1 and 3): a `port_not_open` denial, never an establishment, with the addresses
+    /// of the window's first refusal. One window per device, gateway, dialled transport and dialled
+    /// port, so two closed ports are two windows. Returns as [`State::denied`].
+    pub fn port_not_open(
+        &mut self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        addresses: Addresses,
+        now_ms: i64,
+    ) -> bool {
+        self.deny(
+            gateway_id,
+            device_public_key,
+            session_digest,
+            REASON_PORT_NOT_OPEN,
+            addresses,
+            now_ms,
+        )
+    }
+
+    fn deny(
+        &mut self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        reason: &str,
+        addresses: Addresses,
+        now_ms: i64,
+    ) -> bool {
+        // One window per device, gateway and reason (TT-2250 "Collect repeated denials"), and for
+        // `port_not_open` per dialled transport and port (TT-4064); the session is reported but does
+        // not split the window. A window already due closes first, so this refusal opens a new one
+        // and is queued at once.
+        let in_window = |h: &HeldDenial| {
             h.gateway_id == gateway_id
                 && h.device_public_key == device_public_key
                 && h.reason == reason
-        }) && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
+                && h.addresses.transport == addresses.transport
+                && h.addresses.destination_port == addresses.destination_port
+        };
+        if let Some(index) = self.held.iter().position(in_window)
+            && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
         {
             let held = self.held.remove(index);
             self.close_window(held, now_ms);
         }
-        if let Some(held) = self.held.iter_mut().find(|h| {
-            h.gateway_id == gateway_id
-                && h.device_public_key == device_public_key
-                && h.reason == reason
-        }) {
+        if let Some(held) = self.held.iter_mut().find(|h| in_window(h)) {
             held.repeats += 1;
             held.first_repeat_at.get_or_insert(now_ms);
             held.last_at = now_ms;
@@ -431,6 +609,7 @@ impl State {
             first_at: Some(now_ms),
             last_at: Some(now_ms),
             count: Some(1),
+            addresses: addresses.clone(),
             ..event(Kind::Denied, gateway_id, device_public_key, session_digest)
         };
         let first_report_id = first.report_id.clone();
@@ -440,6 +619,7 @@ impl State {
             device_public_key: device_public_key.to_string(),
             session_digest: session_digest.map(str::to_string),
             reason: reason.to_string(),
+            addresses,
             first_report_id,
             first_at: now_ms,
             first_repeat_at: None,
@@ -840,6 +1020,7 @@ impl State {
                 last_at: Some(held.last_at),
                 count: Some(held.repeats),
                 repeat_of: Some(held.first_report_id),
+                addresses: held.addresses,
                 ..event(
                     Kind::Denied,
                     &held.gateway_id,
@@ -1086,6 +1267,7 @@ fn report(
         last_at: None,
         count: None,
         repeat_of: None,
+        addresses: Addresses::default(),
         name: None,
         domain: None,
     }
@@ -1151,26 +1333,28 @@ impl ConnectionEvents {
 
     /// See [`State::flow_admitted`]. Memory only: the writer saves a new connection at once, in
     /// the background, so the admission's reply never waits for the disk (TT-2514).
-    #[allow(clippy::too_many_arguments)]
-    pub fn flow_admitted(
+    pub fn flow_admitted(&self, flow: &ConnectionFlow, now_ms: i64) -> Option<String> {
+        self.update(|state| state.flow_admitted(flow, now_ms))
+    }
+
+    /// See [`State::port_not_open`]. Memory only, like [`ConnectionEvents::denied`].
+    pub fn port_not_open(
         &self,
         gateway_id: &str,
         device_public_key: &str,
         session_digest: Option<&str>,
-        user_id: &str,
-        node_id: &str,
+        addresses: Addresses,
         now_ms: i64,
-    ) -> Option<String> {
+    ) {
         self.update(|state| {
-            state.flow_admitted(
+            state.port_not_open(
                 gateway_id,
                 device_public_key,
                 session_digest,
-                user_id,
-                node_id,
+                addresses,
                 now_ms,
             )
-        })
+        });
     }
 
     /// See [`State::denied`]. Memory only: the writer saves a first denial at once and a repeat
@@ -1389,6 +1573,27 @@ mod tests {
             .collect()
     }
 
+    /// A flow of `user-1` on `node`, keyed by `rule` (`None`: no dialled identity).
+    fn flow(
+        gateway: &str,
+        device: &str,
+        digest: Option<&str>,
+        rule: Option<RuleKey>,
+        node: &str,
+    ) -> ConnectionFlow {
+        ConnectionFlow {
+            key: ConnectionKey {
+                gateway_id: gateway.to_string(),
+                device_public_key: device.to_string(),
+                session_digest: digest.map(str::to_string),
+                rule,
+            },
+            user_id: "user-1".to_string(),
+            node_id: node.to_string(),
+            addresses: Addresses::default(),
+        }
+    }
+
     fn admit(
         state: &mut State,
         gateway: &str,
@@ -1396,7 +1601,14 @@ mod tests {
         digest: Option<&str>,
         at: i64,
     ) -> Option<String> {
-        state.flow_admitted(gateway, device, digest, "user-1", "node-1", at)
+        state.flow_admitted(&flow(gateway, device, digest, None, "node-1"), at)
+    }
+
+    fn rule_key(transport: &str, external_port: u16) -> RuleKey {
+        RuleKey {
+            transport: transport.to_string(),
+            external_port,
+        }
     }
 
     #[test]
@@ -2257,6 +2469,368 @@ mod tests {
         );
     }
 
+    fn sample_addresses(port: u16) -> Addresses {
+        Addresses {
+            gateway_hostname: Some("crm.acme.internal".to_string()),
+            transport: Some("TCP".to_string()),
+            destination_port: Some(port),
+            internal_host: Some("erp.internal".to_string()),
+            internal_port: Some(8443),
+            internal_ip: Some("172.30.72.250".to_string()),
+            assigned_vpn_ip: Some("10.20.14.37".to_string()),
+        }
+    }
+
+    /// TT-4064 (spec §B.22 point 1): a connection per port rule. :8080 then :443 on one gateway in
+    /// one session are two connections, each with its own id and, later, its own end; :8080 again
+    /// in that session is none.
+    #[test]
+    fn each_port_rule_of_a_gateway_is_a_connection_of_its_own() {
+        let mut state = State::default();
+        let on_8080 = state
+            .flow_admitted(
+                &flow(
+                    "gw-1",
+                    "dev-A",
+                    Some("d1"),
+                    Some(rule_key("TCP", 8080)),
+                    "node-1",
+                ),
+                T0,
+            )
+            .unwrap();
+        let on_443 = state
+            .flow_admitted(
+                &flow(
+                    "gw-1",
+                    "dev-A",
+                    Some("d1"),
+                    Some(rule_key("TCP", 443)),
+                    "node-1",
+                ),
+                T0 + 1,
+            )
+            .unwrap();
+        assert_ne!(on_8080, on_443);
+        assert!(
+            state
+                .flow_admitted(
+                    &flow(
+                        "gw-1",
+                        "dev-A",
+                        Some("d1"),
+                        Some(rule_key("TCP", 8080)),
+                        "node-1"
+                    ),
+                    T0 + 2,
+                )
+                .is_none(),
+            "the same port again in the session"
+        );
+        assert!(
+            state
+                .flow_admitted(
+                    &flow(
+                        "gw-1",
+                        "dev-A",
+                        Some("d1"),
+                        Some(rule_key("UDP", 8080)),
+                        "node-1"
+                    ),
+                    T0 + 3,
+                )
+                .is_some(),
+            "a UDP rule on the same port is another service"
+        );
+        assert_eq!(state.open_connections().len(), 3);
+
+        // One observation for the device and gateway ends every connection, each with its own end.
+        let ended = state.end_connections(T0 + 9, |_| Some((Observation::EntitlementRemoved, 1)));
+        assert_eq!(ended.len(), 3);
+        let mut ended_ids: Vec<Option<&str>> = state
+            .queued()
+            .iter()
+            .filter(|e| e.kind == Kind::Ended)
+            .map(|e| e.connection_id.as_deref())
+            .collect();
+        ended_ids.sort_unstable();
+        ended_ids.dedup();
+        assert_eq!(ended_ids.len(), 3, "one end per connection");
+        assert!(state.open_connections().is_empty());
+    }
+
+    /// A flow without the dialled identity keeps the per-gateway key, apart from the rule-keyed ones.
+    #[test]
+    fn a_flow_without_the_dialled_identity_keeps_a_connection_per_gateway() {
+        let mut state = State::default();
+        assert!(admit(&mut state, "gw-1", "dev-A", Some("d1"), T0).is_some());
+        assert!(admit(&mut state, "gw-1", "dev-A", Some("d1"), T0 + 1).is_none());
+        assert!(
+            state
+                .flow_admitted(
+                    &flow(
+                        "gw-1",
+                        "dev-A",
+                        Some("d1"),
+                        Some(rule_key("TCP", 443)),
+                        "node-1"
+                    ),
+                    T0 + 2,
+                )
+                .is_some()
+        );
+        assert_eq!(state.open_connections().len(), 2);
+    }
+
+    /// TT-4064 (spec §B.22 point 5): the establishment carries the addresses of the first flow, and
+    /// the connection keeps them; a later flow of it changes neither.
+    #[test]
+    fn an_establishment_carries_the_addresses_of_its_first_flow() {
+        let mut state = State::default();
+        let first = ConnectionFlow {
+            addresses: sample_addresses(8080),
+            ..flow(
+                "gw-1",
+                "dev-A",
+                Some("d1"),
+                Some(rule_key("TCP", 8080)),
+                "node-1",
+            )
+        };
+        state.flow_admitted(&first, T0);
+        let later = ConnectionFlow {
+            addresses: Addresses {
+                assigned_vpn_ip: Some("10.20.14.99".to_string()),
+                ..sample_addresses(8080)
+            },
+            ..first.clone()
+        };
+        state.flow_admitted(&later, T0 + 1);
+
+        assert_eq!(
+            state.open_connections()[0].addresses,
+            sample_addresses(8080)
+        );
+        let json = serde_json::to_value(&state.queued()[0]).unwrap();
+        assert_eq!(json["gateway_hostname"], "crm.acme.internal");
+        assert_eq!(json["transport"], "TCP");
+        assert_eq!(json["destination_port"], 8080);
+        assert_eq!(json["internal_host"], "erp.internal");
+        assert_eq!(json["internal_port"], 8443);
+        assert_eq!(json["internal_ip"], "172.30.72.250");
+        assert_eq!(json["assigned_vpn_ip"], "10.20.14.37");
+        assert_eq!(
+            serde_json::from_value::<ConnectionEvent>(json).unwrap(),
+            state.queued()[0],
+            "the state file reads its own reports back"
+        );
+    }
+
+    /// An address the Connector does not know is left out of the report, not sent empty.
+    #[test]
+    fn unknown_addresses_are_left_out() {
+        let mut state = State::default();
+        let older_node = ConnectionFlow {
+            addresses: Addresses {
+                gateway_hostname: Some("crm.acme.internal".to_string()),
+                ..Addresses::default()
+            },
+            ..flow("gw-1", "dev-A", None, None, "node-1")
+        };
+        state.flow_admitted(&older_node, T0);
+        let json = serde_json::to_value(&state.queued()[0]).unwrap();
+        assert_eq!(json["gateway_hostname"], "crm.acme.internal");
+        for absent in [
+            "transport",
+            "destination_port",
+            "internal_host",
+            "internal_port",
+            "internal_ip",
+            "assigned_vpn_ip",
+        ] {
+            assert!(json.get(absent).is_none(), "{absent}: {json}");
+        }
+    }
+
+    /// TT-4064 (spec §B.22 point 5): `internal_ip` only for a host configured by name, from the
+    /// cache; a configured address is already the address.
+    #[test]
+    fn the_resolved_internal_ip_is_reported_only_for_a_host_name() {
+        let dialled = Dialled {
+            transport: crate::flow_table::Transport::Udp,
+            gateway_address: std::net::Ipv4Addr::new(10, 99, 0, 3),
+            destination_port: 514,
+        };
+        let rule = |host: &str| PortRule {
+            transport: crate::dto::RuleTransport::TcpUdp,
+            external_port: 514,
+            internal_host: host.to_string(),
+            internal_port: 1514,
+        };
+        let cached = Some(std::net::Ipv4Addr::new(172, 30, 72, 250));
+        let by_name = Addresses::of_flow(
+            "logs.acme.internal",
+            Some(dialled),
+            Some(&rule("syslog.internal")),
+            cached,
+            Some("10.20.14.37".to_string()),
+        );
+        assert_eq!(
+            by_name,
+            Addresses {
+                gateway_hostname: Some("logs.acme.internal".to_string()),
+                transport: Some("UDP".to_string()),
+                destination_port: Some(514),
+                internal_host: Some("syslog.internal".to_string()),
+                internal_port: Some(1514),
+                internal_ip: Some("172.30.72.250".to_string()),
+                assigned_vpn_ip: Some("10.20.14.37".to_string()),
+            }
+        );
+        let by_address = Addresses::of_flow(
+            "logs.acme.internal",
+            Some(dialled),
+            Some(&rule("10.0.0.7")),
+            cached,
+            None,
+        );
+        assert_eq!(by_address.internal_ip, None);
+        assert_eq!(by_address.internal_host.as_deref(), Some("10.0.0.7"));
+        let unresolved = Addresses::of_flow(
+            "logs.acme.internal",
+            Some(dialled),
+            Some(&rule("syslog.internal")),
+            None,
+            None,
+        );
+        assert_eq!(
+            unresolved.internal_ip, None,
+            "left out when the cache holds none"
+        );
+    }
+
+    /// TT-4064 (spec §B.22 point 3): `port_not_open` is collapsed like any denial, in a window per
+    /// device, gateway, dialled transport and dialled port; the first row and the follow-up carry the
+    /// addresses of the first refusal.
+    #[test]
+    fn port_not_open_is_collapsed_per_dialled_transport_and_port() {
+        let mut state = State::default();
+        let on = |port: u16, vpn_ip: &str| Addresses {
+            gateway_hostname: Some("crm.acme.internal".to_string()),
+            transport: Some("TCP".to_string()),
+            destination_port: Some(port),
+            internal_host: None,
+            internal_port: None,
+            internal_ip: None,
+            assigned_vpn_ip: Some(vpn_ip.to_string()),
+        };
+        assert!(state.port_not_open("gw-1", "dev-A", Some("d1"), on(8081, "10.20.14.37"), T0));
+        assert!(!state.port_not_open("gw-1", "dev-A", Some("d1"), on(8081, "10.20.14.38"), T0 + 1));
+        assert!(!state.port_not_open("gw-1", "dev-A", Some("d1"), on(8081, "10.20.14.37"), T0 + 2));
+        assert!(
+            state.port_not_open("gw-1", "dev-A", Some("d1"), on(9090, "10.20.14.37"), T0 + 3),
+            "another closed port is another window"
+        );
+        assert!(
+            state.port_not_open(
+                "gw-1",
+                "dev-A",
+                Some("d1"),
+                Addresses {
+                    transport: Some("UDP".to_string()),
+                    ..on(8081, "10.20.14.37")
+                },
+                T0 + 4,
+            ),
+            "another transport is another window"
+        );
+        assert!(
+            state.denied("gw-1", "dev-A", Some("d1"), "not_entitled", T0 + 5),
+            "another reason is another window"
+        );
+        assert_eq!(state.queued().len(), 4);
+        let first = state.queued()[0].clone();
+        assert_eq!(first.kind, Kind::Denied);
+        assert_eq!(first.reason.as_deref(), Some(REASON_PORT_NOT_OPEN));
+        assert_eq!(first.addresses, on(8081, "10.20.14.37"));
+        assert_eq!(first.connection_id, None, "a denial is no connection");
+        assert!(
+            state.queued()[3].addresses == Addresses::default(),
+            "other denials carry no addresses"
+        );
+
+        state.close_due_windows(T0 + 5 + DENIAL_QUIET_MS);
+        let follow_up = state.queued().last().unwrap();
+        assert_eq!(
+            follow_up.repeat_of.as_deref(),
+            Some(first.report_id.as_str())
+        );
+        assert_eq!(
+            (follow_up.count, follow_up.first_at, follow_up.last_at),
+            (Some(2), Some(T0 + 1), Some(T0 + 2))
+        );
+        assert_eq!(
+            follow_up.addresses,
+            on(8081, "10.20.14.37"),
+            "the first refusal's addresses"
+        );
+        assert!(state.open_connections().is_empty());
+    }
+
+    /// A state file written before connections were per port rule still loads: its open connection
+    /// has no rule and no addresses, and ends at start like every open connection; its held denial
+    /// still closes.
+    #[test]
+    fn a_state_saved_before_connections_were_per_port_rule_still_loads() {
+        let mut state: State = serde_json::from_value(serde_json::json!({
+            "open": [{
+                "connection_id": "c-1",
+                "gateway_id": "gw-1",
+                "device_public_key": "dev-A",
+                "session_digest": "d1",
+                "user_id": "user-1",
+                "node_id": "node-1",
+                "established_at": T0,
+                "establishment": "accepted"
+            }],
+            "queue": [{
+                "report_id": "r-0",
+                "kind": "established",
+                "gateway_id": "gw-2",
+                "device_public_key": "dev-B",
+                "connection_id": "c-0",
+                "user_id": "user-2",
+                "at": T0
+            }],
+            "held": [{
+                "gateway_id": "gw-1",
+                "device_public_key": "dev-C",
+                "session_digest": null,
+                "reason": "not_entitled",
+                "first_report_id": "r-1",
+                "first_at": T0,
+                "first_repeat_at": T0 + 1,
+                "last_at": T0 + 1,
+                "repeats": 1
+            }],
+            "lost": null,
+            "frozen_lost": null
+        }))
+        .expect("the old file shape still loads");
+        assert_eq!(state.open_connections()[0].rule, None);
+        assert_eq!(state.queued()[0].addresses, Addresses::default());
+        let ended = state.restart(T0 + 10);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].connection_id, "c-1");
+        assert!(
+            state
+                .queued()
+                .iter()
+                .any(|e| e.repeat_of.as_deref() == Some("r-1")),
+            "the held denial closed with its follow-up"
+        );
+    }
+
     /// TT-2250 review: two ends in one heartbeat on a full queue. Each end drops the oldest queued
     /// establishment; the connections those belong to must be marked unreported even while the
     /// ends are being queued, so their later removal ends go notice-only instead of being sent
@@ -2349,7 +2923,7 @@ mod tests {
         assert!(admit(&mut state, "gw-1", "dev-A", None, T0 + 2).is_none());
         assert_eq!(state.take_change(), Change::None, "nothing changed");
 
-        state.flow_admitted("gw-1", "dev-A", None, "user-1", "node-2", T0 + 3);
+        state.flow_admitted(&flow("gw-1", "dev-A", None, None, "node-2"), T0 + 3);
         assert_eq!(state.take_change(), Change::Deferred, "the node only");
 
         state.denied("gw-1", "dev-B", None, "not_entitled", T0 + 4);
@@ -2389,7 +2963,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connection-events.json");
         let events = ConnectionEvents::load(&path).await;
-        events.flow_admitted("gw-1", "dev-A", Some("d1"), "user-1", "node-1", T0);
+        events.flow_admitted(&flow("gw-1", "dev-A", Some("d1"), None, "node-1"), T0);
         events.flush().await;
         drop(events);
 
@@ -2417,7 +2991,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connection-events.json");
         let events = std::sync::Arc::new(ConnectionEvents::load(&path).await);
-        events.flow_admitted("gw-1", "dev-A", None, "user-1", "node-1", T0);
+        events.flow_admitted(&flow("gw-1", "dev-A", None, None, "node-1"), T0);
         assert!(on_disk(&path).is_none(), "no write on the admission path");
 
         let writer = tokio::spawn({

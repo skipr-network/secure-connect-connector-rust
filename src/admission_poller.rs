@@ -599,6 +599,7 @@ async fn handle_admission(
         request,
         &mut slot,
         state.connection_events.as_deref(),
+        Some(&state.dns_cache),
     )
     .await;
 
@@ -936,6 +937,7 @@ mod tests {
                 flow_table: Arc::new(Mutex::new(FlowTable::new())),
                 recovered_packet_tx: tx,
                 connection_events: None,
+                dns_cache: Arc::new(crate::dns_cache::DnsCache::new()),
             },
             rx,
         )
@@ -1612,6 +1614,7 @@ mod tests {
                 transport: None,
                 gateway_address: None,
                 destination_port: None,
+                assigned_vpn_ip: None,
             };
             state.flow_table.lock().unwrap().buffer_pending_packet(
                 "n-1",
@@ -1672,6 +1675,7 @@ mod tests {
             transport: None,
             gateway_address: None,
             destination_port: None,
+            assigned_vpn_ip: None,
         };
 
         handle_admission(
@@ -2418,6 +2422,7 @@ mod tests {
             flow_table: Arc::new(Mutex::new(FlowTable::new())),
             recovered_packet_tx: tx,
             connection_events: Some(events.clone()),
+            dns_cache: Arc::new(crate::dns_cache::DnsCache::new()),
         };
         let device = crate::crypto::generate_keypair();
         let signed = r#"{"device_id":"d-1","public_key":"k","protocol":"openvpn","provision_token":"_iwW9JAVm5D-Hv0tZ_1Wp9B2tk5o4pdDSmJ8M040V3Q"}"#;
