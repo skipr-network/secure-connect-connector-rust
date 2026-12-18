@@ -18,10 +18,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
-use crate::access::{
-    AccessDecision, RefusalReason, decide_access, gateway_rules, record_access_decision,
-};
+use crate::access::{AccessDecision, RefusalReason, decide_access, record_access_decision};
 use crate::audit::{AuditEvent, AuditLog};
+use crate::connection_events::is_reportable_name;
 use crate::crypto;
 use crate::dto::PortRule;
 use crate::flow_table::{Dialled, FlowTable, Transport};
@@ -73,7 +72,7 @@ pub struct FlowAdmissionRequest {
 impl FlowAdmissionRequest {
     /// `assigned_vpn_ip` when it is an IP address, in its canonical form; `None` otherwise.
     pub fn assigned_vpn_ip(&self) -> Option<String> {
-        lenient_assigned_vpn_ip(self.assigned_vpn_ip.as_ref(), "admission")
+        lenient_assigned_vpn_ip(self.assigned_vpn_ip.as_ref(), Carrier::Flow(&self.flow_id))
     }
 
     /// The dialled identity, if the admission carries all of it in a usable form; `None` for a node
@@ -87,28 +86,54 @@ impl FlowAdmissionRequest {
     }
 }
 
+/// The message an `assigned_vpn_ip` came in, named in the warning about an unusable one so an
+/// operator can tell which flow or lookup carried it (TT-4064, TT-4234).
+#[derive(Clone, Copy)]
+pub(crate) enum Carrier<'a> {
+    /// A flow admission, by its `flow_id`.
+    Flow(&'a str),
+    /// A DNS admission, by its `correlation_id`.
+    Dns(&'a str),
+    /// A `name_not_found` note, which carries no id of its own.
+    NameNote,
+}
+
+impl Carrier<'_> {
+    fn warn_unusable(self, problem: &str) {
+        match self {
+            Carrier::Flow(flow_id) => tracing::warn!(
+                %flow_id,
+                "admission carries an assigned_vpn_ip that {problem} - leaving it out of the connection event"
+            ),
+            Carrier::Dns(correlation_id) => tracing::warn!(
+                %correlation_id,
+                "DNS admission carries an assigned_vpn_ip that {problem} - leaving it out of the connection event"
+            ),
+            Carrier::NameNote => tracing::warn!(
+                "name_not_found note carries an assigned_vpn_ip that {problem} - leaving it out of the connection event"
+            ),
+        }
+    }
+}
+
 /// An `assigned_vpn_ip` read leniently (TT-4064, TT-4234): an IP address in its canonical form, or
 /// `None` when it is absent, null or unusable - never a reason to refuse what carries it. The value
-/// itself is never logged (TT-2882); `what` names the message it came in.
+/// itself is never logged (TT-2882).
 pub(crate) fn lenient_assigned_vpn_ip(
     value: Option<&serde_json::Value>,
-    what: &str,
+    carrier: Carrier<'_>,
 ) -> Option<String> {
     match value? {
         serde_json::Value::String(value) => match value.trim().parse::<std::net::IpAddr>() {
             Ok(address) => Some(address.to_string()),
             Err(_) => {
-                tracing::warn!(
-                    "{what} carries an assigned_vpn_ip that is not an IP address - leaving it out of the connection event"
-                );
+                carrier.warn_unusable("is not an IP address");
                 None
             }
         },
         serde_json::Value::Null => None,
         _ => {
-            tracing::warn!(
-                "{what} carries an assigned_vpn_ip that is not a string - leaving it out of the connection event"
-            );
+            carrier.warn_unusable("is not a string");
             None
         }
     }
@@ -504,6 +529,33 @@ async fn authenticate_and_decide(
             user_id,
             gateway_hostname,
         } => (rules.clone(), user_id.clone(), gateway_hostname.clone()),
+        AccessDecision::NotEntitled { rules } => {
+            let reason = RefusalReason::NotEntitled;
+            record_access_decision(
+                audit_log,
+                gateway_id,
+                &user_public_key,
+                &decision,
+                Some(reason.as_audit_str()),
+            )
+            .await;
+            // TT-4234 (spec §B.22 point 5): what the user addressed, and where the gateway leads by
+            // the rules of the bundle that refused the device.
+            if let Some(events) = events {
+                events.not_entitled(
+                    gateway_id,
+                    &user_public_key,
+                    session_digest.as_deref(),
+                    crate::connection_events::Addresses::of_not_entitled(
+                        addressed.address,
+                        rules,
+                        addressed.assigned_vpn_ip,
+                    ),
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            return AdmissionOutcome::Refused(reason.as_wire_str());
+        }
         AccessDecision::Refused(reason) => {
             let reason = *reason;
             record_access_decision(
@@ -514,30 +566,13 @@ async fn authenticate_and_decide(
                 Some(reason.as_audit_str()),
             )
             .await;
-            if reason == RefusalReason::NotEntitled {
-                // TT-4234 (spec §B.22 point 5): what the user addressed and where the gateway leads.
-                if let Some(events) = events {
-                    events.not_entitled(
-                        gateway_id,
-                        &user_public_key,
-                        session_digest.as_deref(),
-                        crate::connection_events::Addresses::of_not_entitled(
-                            addressed.address,
-                            &gateway_rules(policy_store, gateway_id),
-                            addressed.assigned_vpn_ip,
-                        ),
-                        chrono::Utc::now().timestamp_millis(),
-                    );
-                }
-            } else {
-                record_denial(
-                    events,
-                    gateway_id,
-                    &user_public_key,
-                    session_digest.as_deref(),
-                    reason.as_audit_str(),
-                );
-            }
+            record_denial(
+                events,
+                gateway_id,
+                &user_public_key,
+                session_digest.as_deref(),
+                reason.as_audit_str(),
+            );
             return AdmissionOutcome::Refused(reason.as_wire_str());
         }
     };
@@ -624,7 +659,6 @@ pub fn handle_name_not_found(
     note: NameNotFoundNote,
     events: Option<&crate::connection_events::ConnectionEvents>,
 ) -> bool {
-    use crate::connection_events::MAX_NAME_LEN;
     let Some(events) = events else {
         return false;
     };
@@ -640,11 +674,7 @@ pub fn handle_name_not_found(
     };
     // The Portal rejects an empty name or domain; one longer than a DNS name could never fit a
     // heartbeat and would hold up every report behind it.
-    if name.is_empty()
-        || domain.is_empty()
-        || name.len() > MAX_NAME_LEN
-        || domain.len() > MAX_NAME_LEN
-    {
+    if !is_reportable_name(&name) || !is_reportable_name(&domain) {
         tracing::debug!("name_not_found note with an empty or over-long name or domain - dropped");
         return false;
     }
@@ -654,8 +684,7 @@ pub fn handle_name_not_found(
         return false;
     };
     let session_digest = live_sessions::session_digest(&signed_message);
-    let assigned_vpn_ip =
-        lenient_assigned_vpn_ip(note.assigned_vpn_ip.as_ref(), "name_not_found note");
+    let assigned_vpn_ip = lenient_assigned_vpn_ip(note.assigned_vpn_ip.as_ref(), Carrier::NameNote);
     events.name_not_found(
         &user_public_key,
         session_digest.as_deref(),
@@ -1112,11 +1141,14 @@ pub(crate) async fn handle_dns_admission_in_slot(
         slot,
         events,
         Addressed {
-            // TT-4234: the looked-up hostname, without a port.
-            address: (!request.hostname.is_empty()).then(|| (request.hostname.clone(), None)),
+            // TT-4234: the looked-up hostname, without a port. It comes from the node outside the
+            // device's signature, so one that is not a DNS name in length is left out: it could
+            // never fit a heartbeat and would hold up every report behind it.
+            address: is_reportable_name(&request.hostname)
+                .then(|| (request.hostname.clone(), None)),
             assigned_vpn_ip: lenient_assigned_vpn_ip(
                 request.assigned_vpn_ip.as_ref(),
-                "DNS admission",
+                Carrier::Dns(&request.correlation_id),
             ),
         },
     )
@@ -3544,6 +3576,30 @@ mod tests {
             {"internal_host": "splunk-1.corp", "internal_port": 8000},
             {"internal_host": "splunk-2.corp", "internal_port": 8089}
         ])
+    }
+
+    /// TT-4234 (PR #47 review): the node supplies the looked-up hostname outside the device's
+    /// signature. One longer than a DNS name is left out of the report, so the denial is still
+    /// reported, with its endpoints and IP, and stays the size of any other.
+    #[tokio::test]
+    async fn a_refused_lookup_of_an_over_long_hostname_leaves_the_hostname_out() {
+        let refusing = Refusing::new(splunk_rules()).await;
+        let over_long = format!("{}.customer-c.internal", "a".repeat(300 * 1024));
+
+        refusing.look_up(&over_long, vpn_ip("10.20.14.37")).await;
+
+        let reports = refusing.reports();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report["reason"], "not_entitled");
+        assert!(report.get("gateway_hostname").is_none(), "{report}");
+        assert_eq!(report["assigned_vpn_ip"], "10.20.14.37");
+        assert_eq!(report["internal_endpoints"], splunk_endpoints());
+        assert!(
+            report.to_string().len() < 2_300,
+            "{}",
+            report.to_string().len()
+        );
     }
 
     /// TT-4234 acceptance: a refused lookup reports the hostname without a port, the endpoints of

@@ -55,14 +55,16 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The most reports the queue holds; over it, `name_not_found` reports go first, then denials,
 /// then the oldest establishment with its end (§B.22 points 5 and 9).
 pub const MAX_QUEUED: usize = 10_000;
-/// The most connection events one heartbeat carries (§B.22 point 5). An established report with
-/// its addresses at their longest (two 253-character names, an IPv6 tunnel address) is about 1,100
-/// bytes, so 200 come to about 216 KiB; a `name_not_found` report with a 253-character name and
-/// domain is about 940 bytes, about 183 KiB for 200. With a long unresolved-host list either can
-/// pass the Agent's 256 KiB limit, so the heartbeat takes only as many from the front of the batch
-/// as keep the whole request, the unresolved-host list included, within
-/// `dto::HEARTBEAT_BODY_BUDGET_BYTES` (`main::connection_events_within_body_limit`), and the rest
-/// wait for the next heartbeat.
+/// The most connection events one heartbeat carries (§B.22 point 5). The largest report is a
+/// `not_entitled` denial with its addresses at their longest (a 253-character hostname, an IPv6
+/// tunnel address, five endpoints with 253-character hosts and the count of the rest): about 2,300
+/// bytes, so 200 of them come to about 450 KiB. An established report at its longest is about
+/// 1,100 bytes, and a `name_not_found` report about 940. A full batch can therefore pass the
+/// Agent's 256 KiB limit, so the heartbeat takes only as many from the front of the batch as keep
+/// the whole request, the unresolved-host list included, within `dto::HEARTBEAT_BODY_BUDGET_BYTES`
+/// (`main::connection_events_within_body_limit`), and the rest wait for the next heartbeat. Every
+/// name the node supplies is checked against `MAX_NAME_LEN` before it is queued, so no single report
+/// can be larger than that budget.
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
@@ -74,6 +76,13 @@ pub const MAX_HELD_DENIALS: usize = 1_000;
 pub const MAX_HELD_NAMES: usize = 1_000;
 /// The longest `name` or `domain` a report carries: a DNS name in canonical form (§B.22 point 9).
 pub const MAX_NAME_LEN: usize = 253;
+
+/// Whether a name the node supplied may go into a report: not empty, and no longer than a DNS name
+/// (§B.22 points 5 and 9). Every such name is checked before it is queued, so no report can grow
+/// past a heartbeat and hold up the reports behind it.
+pub fn is_reportable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_LEN
+}
 /// A denial's window closes once no repeat has come for this long... (TT-2250 comment 71741).
 /// `name_not_found` windows use the same timers (§B.22 point 9).
 pub const DENIAL_QUIET_MS: i64 = 10 * 60 * 1000;
