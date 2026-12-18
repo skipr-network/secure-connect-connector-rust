@@ -57,7 +57,7 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_QUEUED: usize = 10_000;
 /// The most connection events one heartbeat carries (§B.22 point 5). The largest report is a
 /// `not_entitled` denial with its addresses at their longest (a 253-character hostname, an IPv6
-/// tunnel address, five endpoints with 253-character hosts and the count of the rest): about 2,300
+/// tunnel address, five endpoints with 255-character hosts and the count of the rest): about 2,300
 /// bytes, so 200 of them come to about 450 KiB. An established report at its longest is about
 /// 1,100 bytes, and a `name_not_found` report about 940. A full batch can therefore pass the
 /// Agent's 256 KiB limit, so the heartbeat takes only as many from the front of the batch as keep
