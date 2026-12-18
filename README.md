@@ -135,8 +135,9 @@ occasional ancient or malformed entry always has been).
 `pending-gateway-end-reports.json` in the same directory: the gateway-end reports (TT-2464)
 waiting for a successful heartbeat, so a revoked user's **Access removed** notice still arrives
 after a Connector restart, and `connection-events.json`: the Private Gateway connection events
-(TT-2250) - open connections, events waiting for the Portal's result, open denial windows and
-open "service name not found" windows (TT-4065), saved in the background and once more on a stop (SIGTERM). Both survive a restart and are removed
+(TT-2250) - open connections, events waiting for the Portal's result, open denial windows with
+the addresses of their first refusal (TT-4064, TT-4234) and open "service name not found" windows
+with the first lookup's assigned IP (TT-4065, TT-4234), saved in the background and once more on a stop (SIGTERM). Both survive a restart and are removed
 on decommissioning. The directory must stay writable by the service
 user.
 

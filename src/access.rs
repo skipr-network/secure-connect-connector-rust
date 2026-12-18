@@ -29,7 +29,26 @@ pub enum AccessDecision {
         /// TT-4064: the gateway's hostname in the bundle that admitted it, for its connection event.
         gateway_hostname: String,
     },
+    /// The device is not on the gateway's entitlement list (`RefusalReason::NotEntitled`), with the
+    /// gateway's port rules in the bundle that refused it: where the gateway leads, for the report
+    /// of the refusal (TT-4234, spec §B.22 point 5). Taken from the same bundle the decision was made
+    /// on, so a heartbeat applied afterwards cannot change or remove them.
+    NotEntitled {
+        rules: Vec<PortRule>,
+    },
     Refused(RefusalReason),
+}
+
+#[cfg(test)]
+impl AccessDecision {
+    /// Why the device was refused; `None` when it was allowed.
+    pub fn refusal(&self) -> Option<RefusalReason> {
+        match self {
+            AccessDecision::Allowed { .. } => None,
+            AccessDecision::NotEntitled { .. } => Some(RefusalReason::NotEntitled),
+            AccessDecision::Refused(reason) => Some(*reason),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,10 +115,7 @@ pub async fn decide_access_and_audit(
     device_public_key: &str,
 ) -> AccessDecision {
     let decision = decide_access(store, gateway_id, device_public_key);
-    let reason = match &decision {
-        AccessDecision::Allowed { .. } => None,
-        AccessDecision::Refused(reason) => Some(reason.as_audit_str()),
-    };
+    let reason = decision.refusal().map(RefusalReason::as_audit_str);
     record_access_decision(audit_log, gateway_id, device_public_key, &decision, reason).await;
     decision
 }
@@ -173,7 +189,9 @@ fn decide_access_at(
             rules: bundle.rules(),
             gateway_hostname: bundle.hostname.clone(),
         },
-        None => AccessDecision::Refused(RefusalReason::NotEntitled),
+        None => AccessDecision::NotEntitled {
+            rules: bundle.rules(),
+        },
     }
 }
 
@@ -289,10 +307,7 @@ mod tests {
         // presented device key matters.
         let decision = decide_access_at(&store, "gw-1", "device-key-EVIL", now);
 
-        assert_eq!(
-            decision,
-            AccessDecision::Refused(RefusalReason::NotEntitled)
-        );
+        assert_eq!(decision.refusal(), Some(RefusalReason::NotEntitled));
     }
 
     /// A user entitled by role before ever pairing a device (`device_public_key: None`) must
@@ -320,10 +335,7 @@ mod tests {
 
         let decision = decide_access_at(&store, "gw-1", "device-key-1", now);
 
-        assert_eq!(
-            decision,
-            AccessDecision::Refused(RefusalReason::NotEntitled)
-        );
+        assert_eq!(decision.refusal(), Some(RefusalReason::NotEntitled));
     }
 
     #[test]
@@ -344,10 +356,7 @@ mod tests {
 
         let decision = decide_access_at(&store, "gw-1", "device-key-ghost", now);
 
-        assert_eq!(
-            decision,
-            AccessDecision::Refused(RefusalReason::NotEntitled)
-        );
+        assert_eq!(decision.refusal(), Some(RefusalReason::NotEntitled));
     }
 
     #[test]
@@ -505,10 +514,7 @@ mod tests {
         let unknown_gateway =
             decide_access_and_audit(&store, &audit_log, "gw-UNKNOWN", "device-key-1").await;
 
-        assert_eq!(
-            not_entitled,
-            AccessDecision::Refused(RefusalReason::NotEntitled)
-        );
+        assert_eq!(not_entitled.refusal(), Some(RefusalReason::NotEntitled));
         assert_eq!(
             unknown_gateway,
             AccessDecision::Refused(RefusalReason::UnknownGateway)
@@ -576,6 +582,31 @@ mod tests {
         assert_eq!(
             decision,
             AccessDecision::Refused(RefusalReason::NoPolicyApplied)
+        );
+    }
+
+    /// TT-4234 (spec §B.22 point 5): a `not_entitled` refusal carries the port rules of the bundle
+    /// that refused the device, so its report never depends on a later read of the policy.
+    #[test]
+    fn a_not_entitled_refusal_carries_the_refusing_bundles_rules() {
+        let store = PolicyStore::new();
+        let now = DateTime::parse_from_rfc3339("2026-08-27T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        store
+            .apply(response(
+                "2099-01-01T00:00:00Z",
+                vec![bundle("gw-1", vec![])],
+            ))
+            .unwrap();
+
+        let decision = decide_access_at(&store, "gw-1", "device-key-1", now);
+
+        assert_eq!(
+            decision,
+            AccessDecision::NotEntitled {
+                rules: bundle("gw-1", vec![]).rules()
+            }
         );
     }
 }
