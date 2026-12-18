@@ -133,6 +133,23 @@ pub async fn record_access_decision(
     }
 }
 
+/// The port rules of `gateway_id` in the current policy, for the report of a `not_entitled`
+/// refusal (§B.22 point 5, TT-4234): where the gateway leads, though the device may not go there.
+/// Empty when no policy holds the gateway. Read right after the decision, so a heartbeat applied in
+/// between can only show the newer rules of the same gateway.
+pub fn gateway_rules(store: &PolicyStore, gateway_id: &str) -> Vec<PortRule> {
+    store
+        .current()
+        .and_then(|state| {
+            state
+                .policy_bundles
+                .iter()
+                .find(|bundle| bundle.gateway_id == gateway_id)
+                .map(crate::dto::PolicyBundle::rules)
+        })
+        .unwrap_or_default()
+}
+
 fn decide_access_at(
     store: &PolicyStore,
     gateway_id: &str,

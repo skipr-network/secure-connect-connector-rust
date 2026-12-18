@@ -42,6 +42,14 @@ use crate::gateway_end::new_report_id;
 /// the report is new.
 pub const REASON_PORT_NOT_OPEN: &str = "port_not_open";
 
+/// The denial reason of a device the gateway's entitlement list does not hold (§B.22 point 3). Its
+/// report carries the addresses of the window's first refusal (TT-4234).
+pub const REASON_NOT_ENTITLED: &str = "not_entitled";
+
+/// How many internal endpoints a `not_entitled` denial lists; further ones are only counted
+/// (§B.22 point 5, TT-4234).
+pub const MAX_LISTED_ENDPOINTS: usize = 5;
+
 /// How long a report waits for the Portal before it is dropped and counted as lost (§B.22 point 5).
 pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The most reports the queue holds; over it, `name_not_found` reports go first, then denials,
@@ -162,8 +170,8 @@ pub struct ConnectionKey {
     pub rule: Option<RuleKey>,
 }
 
-/// The addresses of a connection's first flow, or of a `port_not_open` denial's first refusal
-/// (§B.22 point 5, TT-4064). Each is left out when it is not known: a node that predates the
+/// The addresses of a connection's first flow, of a `port_not_open` denial's first refusal
+/// (§B.22 point 5, TT-4064), or of a `not_entitled` denial's first refusal (TT-4234). Each is left out when it is not known: a node that predates the
 /// dialled identity sends no transport or port, so no rule and no internal address is known for its
 /// flow, and one that predates `assigned_vpn_ip` sends none.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -191,9 +199,62 @@ pub struct Addresses {
     /// SecureConnect assigned to the device for its session (§B.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_vpn_ip: Option<String>,
+    /// For `not_entitled` (TT-4234): where the gateway leads, at most [`MAX_LISTED_ENDPOINTS`]
+    /// different internal endpoints of its port rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_endpoints: Option<Vec<InternalEndpoint>>,
+    /// For `not_entitled` (TT-4234): how many further endpoints the gateway has; left out when the
+    /// list holds them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_endpoints_more: Option<u32>,
+}
+
+/// One place a gateway leads: a port rule's internal host and port (§B.22 point 5, TT-4234).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalEndpoint {
+    pub internal_host: String,
+    pub internal_port: u16,
 }
 
 impl Addresses {
+    /// The addresses of a `not_entitled` refusal (§B.22 point 5, TT-4234). `addressed` is what the
+    /// user addressed: the looked-up hostname without a port, or the dialled gateway address with
+    /// the dialled port. `rules` are the gateway's port rules in the bundle that refused the device:
+    /// all of them, also when one port was dialled, since the refusal is for the gateway. Ordered by
+    /// external port, then transport; a host and port two rules share is one endpoint.
+    pub fn of_not_entitled(
+        addressed: Option<(String, Option<u16>)>,
+        rules: &[PortRule],
+        assigned_vpn_ip: Option<String>,
+    ) -> Self {
+        let mut ordered: Vec<&PortRule> = rules.iter().collect();
+        ordered.sort_by_key(|rule| (rule.external_port, transport_rank(&rule.transport)));
+        let mut endpoints: Vec<InternalEndpoint> = Vec::new();
+        for rule in ordered {
+            let endpoint = InternalEndpoint {
+                internal_host: rule.internal_host.clone(),
+                internal_port: rule.internal_port,
+            };
+            if !endpoints.contains(&endpoint) {
+                endpoints.push(endpoint);
+            }
+        }
+        let more = endpoints.len().saturating_sub(MAX_LISTED_ENDPOINTS);
+        endpoints.truncate(MAX_LISTED_ENDPOINTS);
+        let (gateway_hostname, destination_port) = match addressed {
+            Some((address, port)) => (Some(address), port),
+            None => (None, None),
+        };
+        Self {
+            gateway_hostname,
+            destination_port,
+            assigned_vpn_ip,
+            internal_endpoints: (!endpoints.is_empty()).then_some(endpoints),
+            internal_endpoints_more: (more > 0).then(|| u32::try_from(more).unwrap_or(u32::MAX)),
+            ..Self::default()
+        }
+    }
+
     /// The addresses of an admitted flow: `dialled` is what the node said the user dialled, `rule`
     /// the one port rule that serves it, `internal_ip` the cached address of its internal host.
     pub fn of_flow(
@@ -216,7 +277,19 @@ impl Addresses {
                 .and(internal_ip)
                 .map(|ip| ip.to_string()),
             assigned_vpn_ip,
+            ..Self::default()
         }
+    }
+}
+
+/// The order of a rule's transport among rules on one external port (§B.22 point 5, TT-4234).
+fn transport_rank(transport: &crate::dto::RuleTransport) -> u8 {
+    use crate::dto::RuleTransport;
+    match transport {
+        RuleTransport::Tcp => 0,
+        RuleTransport::Udp => 1,
+        RuleTransport::TcpUdp => 2,
+        RuleTransport::Unknown(_) => 3,
     }
 }
 
@@ -362,8 +435,10 @@ struct HeldDenial {
     device_public_key: String,
     session_digest: Option<String>,
     reason: String,
-    /// For `port_not_open`, the addresses of the window's first refusal; its transport and dialled
-    /// port are part of the window's key (§B.22 point 3). Empty for every other reason.
+    /// For `port_not_open` and `not_entitled`, the addresses of the window's first refusal, repeated
+    /// on the follow-up. For `port_not_open` its transport and dialled port are part of the window's
+    /// key (§B.22 point 3); for `not_entitled` they are no part of it (TT-4234). Empty for every other
+    /// reason, and in a `not_entitled` window saved before TT-4234.
     #[serde(default)]
     addresses: Addresses,
     /// The window's first row, already queued.
@@ -388,6 +463,10 @@ struct HeldName {
     name: String,
     /// The own domain of the first lookup; the follow-up reports the same.
     domain: String,
+    /// The first lookup's assigned VPN IP, repeated on the follow-up (TT-4234); `None` when the node
+    /// did not send it, and in a window saved before TT-4234.
+    #[serde(default)]
+    assigned_vpn_ip: Option<String>,
     /// The window's first row, already queued.
     first_report_id: String,
     first_at: i64,
@@ -570,6 +649,28 @@ impl State {
         )
     }
 
+    /// A device the gateway's entitlement list does not hold (§B.22 point 3), with the addresses of
+    /// its refusal (TT-4234). One window per device, gateway and reason, whatever was addressed: a
+    /// refused lookup and refused flows to one port or several stay one window, and the follow-up
+    /// repeats the first refusal's addresses. Returns as [`State::denied`].
+    pub fn not_entitled(
+        &mut self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        addresses: Addresses,
+        now_ms: i64,
+    ) -> bool {
+        self.deny(
+            gateway_id,
+            device_public_key,
+            session_digest,
+            REASON_NOT_ENTITLED,
+            addresses,
+            now_ms,
+        )
+    }
+
     fn deny(
         &mut self,
         gateway_id: &str,
@@ -581,14 +682,17 @@ impl State {
     ) -> bool {
         // One window per device, gateway and reason (TT-2250 "Collect repeated denials"), and for
         // `port_not_open` per dialled transport and port (TT-4064); the session is reported but does
-        // not split the window. A window already due closes first, so this refusal opens a new one
-        // and is queued at once.
+        // not split the window. A `not_entitled` refusal's addresses are no part of its key: what
+        // was dialled does not split it (TT-4234). A window already due closes first, so this
+        // refusal opens a new one and is queued at once.
+        let by_port = reason == REASON_PORT_NOT_OPEN;
         let in_window = |h: &HeldDenial| {
             h.gateway_id == gateway_id
                 && h.device_public_key == device_public_key
                 && h.reason == reason
-                && h.addresses.transport == addresses.transport
-                && h.addresses.destination_port == addresses.destination_port
+                && (!by_port
+                    || (h.addresses.transport == addresses.transport
+                        && h.addresses.destination_port == addresses.destination_port))
         };
         if let Some(index) = self.held.iter().position(in_window)
             && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
@@ -650,6 +754,7 @@ impl State {
         session_digest: Option<&str>,
         name: &str,
         domain: &str,
+        assigned_vpn_ip: Option<&str>,
         now_ms: i64,
     ) -> bool {
         let same = |h: &HeldName| {
@@ -691,6 +796,7 @@ impl State {
             first_at: Some(now_ms),
             last_at: Some(now_ms),
             count: Some(1),
+            addresses: name_addresses(assigned_vpn_ip.map(str::to_string)),
             ..report(Kind::NameNotFound, None, device_public_key, session_digest)
         };
         let first_report_id = first.report_id.clone();
@@ -700,6 +806,7 @@ impl State {
             session_digest: session_digest.map(str::to_string),
             name: name.to_string(),
             domain: domain.to_string(),
+            assigned_vpn_ip: assigned_vpn_ip.map(str::to_string),
             first_report_id,
             first_at: now_ms,
             first_repeat_at: None,
@@ -1075,6 +1182,7 @@ impl State {
             ConnectionEvent {
                 name: Some(held.name),
                 domain: Some(held.domain),
+                addresses: name_addresses(held.assigned_vpn_ip),
                 first_at: held.first_repeat_at,
                 last_at: Some(held.last_at),
                 count: Some(held.repeats),
@@ -1295,6 +1403,15 @@ fn event(
     report(kind, Some(gateway_id), device_public_key, session_digest)
 }
 
+/// A `name_not_found` report's only address: the first lookup's assigned VPN IP (TT-4234). The name
+/// is no gateway, so no gateway or internal address.
+fn name_addresses(assigned_vpn_ip: Option<String>) -> Addresses {
+    Addresses {
+        assigned_vpn_ip,
+        ..Addresses::default()
+    }
+}
+
 fn report(
     kind: Kind,
     gateway_id: Option<&str>,
@@ -1412,6 +1529,26 @@ impl ConnectionEvents {
         });
     }
 
+    /// See [`State::not_entitled`]. Memory only, as [`ConnectionEvents::denied`].
+    pub fn not_entitled(
+        &self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        addresses: Addresses,
+        now_ms: i64,
+    ) {
+        self.update(|state| {
+            state.not_entitled(
+                gateway_id,
+                device_public_key,
+                session_digest,
+                addresses,
+                now_ms,
+            )
+        });
+    }
+
     /// See [`State::denied`]. Memory only: the writer saves a first denial at once and a repeat
     /// within [`REPEAT_FLUSH`] (§B.22 point 5).
     pub fn denied(
@@ -1441,10 +1578,18 @@ impl ConnectionEvents {
         session_digest: Option<&str>,
         name: &str,
         domain: &str,
+        assigned_vpn_ip: Option<&str>,
         now_ms: i64,
     ) -> bool {
         self.update(|state| {
-            state.name_not_found(device_public_key, session_digest, name, domain, now_ms)
+            state.name_not_found(
+                device_public_key,
+                session_digest,
+                name,
+                domain,
+                assigned_vpn_ip,
+                now_ms,
+            )
         })
     }
 
@@ -2235,7 +2380,7 @@ mod tests {
     }
 
     fn name(state: &mut State, device: &str, digest: Option<&str>, name: &str, at: i64) -> bool {
-        state.name_not_found(device, digest, name, "acme.internal", at)
+        state.name_not_found(device, digest, name, "acme.internal", None, at)
     }
 
     #[test]
@@ -2660,6 +2805,8 @@ mod tests {
             internal_port: Some(8443),
             internal_ip: Some("172.30.72.250".to_string()),
             assigned_vpn_ip: Some("10.20.14.37".to_string()),
+            internal_endpoints: None,
+            internal_endpoints_more: None,
         }
     }
 
@@ -2867,6 +3014,8 @@ mod tests {
                 internal_port: Some(1514),
                 internal_ip: Some("172.30.72.250".to_string()),
                 assigned_vpn_ip: Some("10.20.14.37".to_string()),
+                internal_endpoints: None,
+                internal_endpoints_more: None,
             }
         );
         let by_address = Addresses::of_flow(
@@ -2905,6 +3054,8 @@ mod tests {
             internal_port: None,
             internal_ip: None,
             assigned_vpn_ip: Some(vpn_ip.to_string()),
+            internal_endpoints: None,
+            internal_endpoints_more: None,
         };
         assert!(state.port_not_open("gw-1", "dev-A", Some("d1"), on(8081, "10.20.14.37"), T0));
         assert!(!state.port_not_open("gw-1", "dev-A", Some("d1"), on(8081, "10.20.14.38"), T0 + 1));
@@ -3228,5 +3379,287 @@ mod tests {
         events.denied("gw-1", "dev-A", None, "not_entitled", T0 + 1);
         events.flush().await;
         assert_eq!(on_disk(&path).unwrap().held[0].repeats, 1);
+    }
+
+    // --- TT-4234: the addresses of a `not_entitled` denial, the assigned IP of a name not found ---
+
+    fn rule_to(
+        transport: crate::dto::RuleTransport,
+        external_port: u16,
+        host: &str,
+        internal_port: u16,
+    ) -> PortRule {
+        PortRule {
+            transport,
+            external_port,
+            internal_host: host.to_string(),
+            internal_port,
+        }
+    }
+
+    fn endpoint(host: &str, port: u16) -> InternalEndpoint {
+        InternalEndpoint {
+            internal_host: host.to_string(),
+            internal_port: port,
+        }
+    }
+
+    fn lookup_refused() -> Addresses {
+        Addresses::of_not_entitled(
+            Some(("splunk.customer-c.internal".to_string(), None)),
+            &[rule_to(
+                crate::dto::RuleTransport::Tcp,
+                443,
+                "10.0.0.5",
+                8443,
+            )],
+            Some("10.20.14.37".to_string()),
+        )
+    }
+
+    fn flow_refused(port: u16) -> Addresses {
+        Addresses::of_not_entitled(
+            Some(("10.99.0.4".to_string(), Some(port))),
+            &[rule_to(
+                crate::dto::RuleTransport::Tcp,
+                443,
+                "10.0.0.6",
+                9443,
+            )],
+            Some("10.20.14.38".to_string()),
+        )
+    }
+
+    /// TT-4234 acceptance: seven rules to seven different internal addresses give five endpoints
+    /// and two more, ordered by external port and then transport.
+    #[test]
+    fn seven_rules_to_seven_addresses_give_five_endpoints_and_two_more() {
+        use crate::dto::RuleTransport::{Tcp, TcpUdp, Udp};
+        let rules = vec![
+            rule_to(Tcp, 9000, "h7.corp", 7),
+            rule_to(Udp, 53, "h2.corp", 2),
+            rule_to(Tcp, 8000, "h6.corp", 6),
+            rule_to(Tcp, 53, "h1.corp", 1),
+            rule_to(TcpUdp, 53, "h3.corp", 3),
+            rule_to(Tcp, 443, "h4.corp", 4),
+            rule_to(Udp, 500, "h5.corp", 5),
+        ];
+        let addresses = Addresses::of_not_entitled(None, &rules, None);
+        assert_eq!(
+            addresses.internal_endpoints,
+            Some(vec![
+                endpoint("h1.corp", 1),
+                endpoint("h2.corp", 2),
+                endpoint("h3.corp", 3),
+                endpoint("h4.corp", 4),
+                endpoint("h5.corp", 5),
+            ])
+        );
+        assert_eq!(addresses.internal_endpoints_more, Some(2));
+    }
+
+    /// TT-4234 acceptance: a TCP and a UDP rule to the same host and port are one endpoint, and a
+    /// list that holds them all has no further count.
+    #[test]
+    fn a_tcp_and_a_udp_rule_to_one_host_and_port_are_one_endpoint() {
+        use crate::dto::RuleTransport::{Tcp, Udp};
+        let addresses = Addresses::of_not_entitled(
+            None,
+            &[
+                rule_to(Udp, 514, "syslog.internal", 1514),
+                rule_to(Tcp, 514, "syslog.internal", 1514),
+            ],
+            None,
+        );
+        assert_eq!(
+            addresses.internal_endpoints,
+            Some(vec![endpoint("syslog.internal", 1514)])
+        );
+        assert_eq!(addresses.internal_endpoints_more, None);
+        let json = serde_json::to_value(&addresses).unwrap();
+        assert!(json.get("internal_endpoints_more").is_none(), "{json}");
+    }
+
+    /// TT-4234: a gateway without port rules sends no endpoint list.
+    #[test]
+    fn a_gateway_without_rules_sends_no_endpoints() {
+        let addresses =
+            Addresses::of_not_entitled(Some(("crm.acme.internal".to_string(), None)), &[], None);
+        let json = serde_json::to_value(&addresses).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"gateway_hostname": "crm.acme.internal"})
+        );
+    }
+
+    /// TT-4234 acceptance: a refused lookup and then refused flows to two ports in the window are one
+    /// report and one follow-up, both with the lookup's addresses.
+    #[test]
+    fn a_refused_lookup_and_refused_flows_are_one_window_with_the_lookups_addresses() {
+        let mut state = State::default();
+        assert!(state.not_entitled("gw-1", "dev-A", Some("d1"), lookup_refused(), T0));
+        assert!(!state.not_entitled("gw-1", "dev-A", Some("d1"), flow_refused(443), T0 + 1_000));
+        assert!(!state.not_entitled("gw-1", "dev-A", Some("d1"), flow_refused(8443), T0 + 2_000));
+        state.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS);
+        let queued = state.queued();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        for report in queued {
+            assert_eq!(report.reason.as_deref(), Some(REASON_NOT_ENTITLED));
+            assert_eq!(report.addresses, lookup_refused());
+        }
+        assert_eq!(queued[1].count, Some(2));
+        assert_eq!(queued[1].repeat_of.as_ref(), Some(&queued[0].report_id));
+    }
+
+    /// TT-4234: the first refusal's addresses are kept with the window in the state file, so a
+    /// reload in the window still gives the follow-up those addresses.
+    #[test]
+    fn a_not_entitled_windows_addresses_survive_a_save_and_reload() {
+        let mut state = State::default();
+        state.not_entitled("gw-1", "dev-A", None, flow_refused(443), T0);
+        state.not_entitled("gw-1", "dev-A", None, lookup_refused(), T0 + 1_000);
+        let mut reloaded: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        reloaded.close_due_windows(T0 + 1_000 + DENIAL_QUIET_MS);
+        let follow_up = reloaded.queued().last().unwrap();
+        assert!(follow_up.repeat_of.is_some());
+        assert_eq!(follow_up.addresses, flow_refused(443));
+    }
+
+    /// TT-4234 acceptance: a state file from before TT-4234 still loads; its `not_entitled` window
+    /// keeps collecting and gives a follow-up without addresses, and its name window one without an
+    /// assigned IP.
+    #[test]
+    fn a_state_file_from_before_tt4234_still_loads() {
+        let mut state: State = serde_json::from_value(serde_json::json!({
+            "open": [],
+            "queue": [],
+            "held": [{
+                "gateway_id": "gw-1",
+                "device_public_key": "dev-A",
+                "session_digest": null,
+                "reason": "not_entitled",
+                "first_report_id": "r-1",
+                "first_at": T0,
+                "first_repeat_at": T0 + 1_000,
+                "last_at": T0 + 1_000,
+                "repeats": 1
+            }],
+            "held_names": [{
+                "device_public_key": "dev-A",
+                "session_digest": null,
+                "name": "crm.acme.internal",
+                "domain": "acme.internal",
+                "first_report_id": "r-2",
+                "first_at": T0,
+                "first_repeat_at": T0 + 1_000,
+                "last_at": T0 + 1_000,
+                "repeats": 1
+            }],
+            "lost": null,
+            "frozen_lost": null
+        }))
+        .expect("the file shape before TT-4234 still loads");
+        assert!(!state.not_entitled("gw-1", "dev-A", None, lookup_refused(), T0 + 2_000));
+        state.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS);
+        let queued = state.queued();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        for follow_up in queued {
+            assert_eq!(follow_up.addresses, Addresses::default());
+            let json = serde_json::to_value(follow_up).unwrap();
+            assert!(json.get("assigned_vpn_ip").is_none(), "{json}");
+            assert!(json.get("internal_endpoints").is_none(), "{json}");
+        }
+        assert_eq!(queued[0].count, Some(2));
+    }
+
+    /// TT-4234: `port_not_open` keeps its window per dialled port; only `not_entitled` stopped
+    /// splitting by it.
+    #[test]
+    fn port_not_open_still_splits_its_window_by_the_dialled_port() {
+        let mut state = State::default();
+        let closed = |port| Addresses {
+            transport: Some("TCP".to_string()),
+            destination_port: Some(port),
+            ..Addresses::default()
+        };
+        assert!(state.port_not_open("gw-1", "dev-A", None, closed(8081), T0));
+        assert!(state.port_not_open("gw-1", "dev-A", None, closed(9090), T0 + 1));
+    }
+
+    /// TT-4234 acceptance: a `name_not_found` window keeps its first lookup's assigned IP and reports
+    /// it on the first report and on the follow-up; a lookup without one reports none.
+    #[test]
+    fn a_name_window_reports_its_first_lookups_assigned_ip() {
+        let mut state = State::default();
+        let lookup = |state: &mut State, ip: Option<&str>, at| {
+            state.name_not_found("dev-A", None, "crm.acme.internal", "acme.internal", ip, at)
+        };
+        assert!(lookup(&mut state, Some("10.20.14.37"), T0));
+        assert!(!lookup(&mut state, Some("10.20.14.99"), T0 + 1_000));
+        assert!(!lookup(&mut state, None, T0 + 2_000));
+        let mut reloaded: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        reloaded.close_due_windows(T0 + 2_000 + DENIAL_QUIET_MS);
+        let queued = reloaded.queued();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        for report in queued {
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["assigned_vpn_ip"], "10.20.14.37", "{json}");
+            assert!(json.get("gateway_hostname").is_none(), "{json}");
+            assert!(json.get("internal_endpoints").is_none(), "{json}");
+        }
+
+        let mut without = State::default();
+        lookup(&mut without, None, T0);
+        let json = serde_json::to_value(&without.queued()[0]).unwrap();
+        assert!(json.get("assigned_vpn_ip").is_none(), "{json}");
+    }
+
+    /// TT-4234 (spec §B.22 point 5): a `not_entitled` denial with its addresses at their longest - a
+    /// 253-character gateway hostname, five 255-character internal hosts and a further count - stays
+    /// within the spec's estimate of about 2,300 bytes, and its follow-up too.
+    #[test]
+    fn the_longest_not_entitled_denial_is_within_the_spec_estimate() {
+        let label = |c: char, len: usize| {
+            let mut name = vec![c.to_string().repeat(63); 5].join(".");
+            name.truncate(len);
+            name
+        };
+        let rules: Vec<PortRule> = (0..7u16)
+            .map(|i| {
+                rule_to(
+                    crate::dto::RuleTransport::Tcp,
+                    60_000 + i,
+                    &label(char::from(b'a' + i as u8), 255),
+                    65_535,
+                )
+            })
+            .collect();
+        let addresses = Addresses::of_not_entitled(
+            Some((label('g', 253), None)),
+            &rules,
+            Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".to_string()),
+        );
+        let mut state = State::default();
+        state.not_entitled(
+            "gw-1",
+            &"k".repeat(64),
+            Some(&"d".repeat(64)),
+            addresses,
+            T0,
+        );
+        state.not_entitled(
+            "gw-1",
+            &"k".repeat(64),
+            Some(&"d".repeat(64)),
+            lookup_refused(),
+            T0 + 1,
+        );
+        state.close_due_windows(T0 + 1 + DENIAL_QUIET_MS);
+        for report in state.queued() {
+            let bytes = serde_json::to_vec(report).unwrap().len();
+            assert!(bytes <= 2_300, "{bytes} bytes");
+        }
     }
 }

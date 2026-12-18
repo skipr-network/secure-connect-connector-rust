@@ -18,7 +18,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
-use crate::access::{AccessDecision, decide_access, record_access_decision};
+use crate::access::{
+    AccessDecision, RefusalReason, decide_access, gateway_rules, record_access_decision,
+};
 use crate::audit::{AuditEvent, AuditLog};
 use crate::crypto;
 use crate::dto::PortRule;
@@ -71,20 +73,7 @@ pub struct FlowAdmissionRequest {
 impl FlowAdmissionRequest {
     /// `assigned_vpn_ip` when it is an IP address, in its canonical form; `None` otherwise.
     pub fn assigned_vpn_ip(&self) -> Option<String> {
-        match self.assigned_vpn_ip.as_ref()? {
-            serde_json::Value::String(value) => match value.trim().parse::<std::net::IpAddr>() {
-                Ok(address) => Some(address.to_string()),
-                Err(_) => {
-                    tracing::warn!(flow_id = %self.flow_id, "admission carries an assigned_vpn_ip that is not an IP address - leaving it out of the connection event");
-                    None
-                }
-            },
-            serde_json::Value::Null => None,
-            _ => {
-                tracing::warn!(flow_id = %self.flow_id, "admission carries an assigned_vpn_ip that is not a string - leaving it out of the connection event");
-                None
-            }
-        }
+        lenient_assigned_vpn_ip(self.assigned_vpn_ip.as_ref(), "admission")
     }
 
     /// The dialled identity, if the admission carries all of it in a usable form; `None` for a node
@@ -95,6 +84,33 @@ impl FlowAdmissionRequest {
             gateway_address: self.gateway_address.as_deref()?.parse().ok()?,
             destination_port: self.destination_port?,
         })
+    }
+}
+
+/// An `assigned_vpn_ip` read leniently (TT-4064, TT-4234): an IP address in its canonical form, or
+/// `None` when it is absent, null or unusable - never a reason to refuse what carries it. The value
+/// itself is never logged (TT-2882); `what` names the message it came in.
+pub(crate) fn lenient_assigned_vpn_ip(
+    value: Option<&serde_json::Value>,
+    what: &str,
+) -> Option<String> {
+    match value? {
+        serde_json::Value::String(value) => match value.trim().parse::<std::net::IpAddr>() {
+            Ok(address) => Some(address.to_string()),
+            Err(_) => {
+                tracing::warn!(
+                    "{what} carries an assigned_vpn_ip that is not an IP address - leaving it out of the connection event"
+                );
+                None
+            }
+        },
+        serde_json::Value::Null => None,
+        _ => {
+            tracing::warn!(
+                "{what} carries an assigned_vpn_ip that is not a string - leaving it out of the connection event"
+            );
+            None
+        }
     }
 }
 
@@ -146,6 +162,11 @@ pub struct DnsAdmissionRequest {
     pub user_public_key: Option<String>,
     pub signature: Option<String>,
     pub signed_data: Option<String>,
+    /// TT-4234 (spec §B.13 point 4): the query's source address, the tunnel address SecureConnect
+    /// assigned to the device for its session. Only reported on a `not_entitled` denial, never part
+    /// of the decision; read leniently, as a flow admission's is.
+    #[serde(default)]
+    pub assigned_vpn_ip: Option<serde_json::Value>,
 }
 
 /// TT-4065 (spec §B.13 point 6, §B.22 point 9): the node's note that a device looked up a name
@@ -159,6 +180,10 @@ pub struct NameNotFoundNote {
     pub user_public_key: Option<String>,
     pub signature: Option<String>,
     pub signed_data: Option<String>,
+    /// TT-4234 (spec §B.13 point 6): the lookup's source address, kept with the window of its
+    /// first lookup and reported with it. Read leniently: a bad value is left out, never the note.
+    #[serde(default)]
+    pub assigned_vpn_ip: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -213,6 +238,15 @@ enum AdmissionOutcome {
     /// SERVFAIL on its own timeout, which clients do not cache as "does not exist" (§B.13 points 4
     /// and 5).
     Undecided(&'static str),
+}
+
+/// What the user addressed with an admission, for the report of a `not_entitled` refusal (TT-4234,
+/// spec §B.22 point 5). Never part of the decision.
+#[derive(Default)]
+struct Addressed {
+    /// The looked-up hostname with no port, or the dialled gateway address with the dialled port.
+    address: Option<(String, Option<u16>)>,
+    assigned_vpn_ip: Option<String>,
 }
 
 /// Which admission the lease check is for: a flow waits up to `flow_wait` for a fresher snapshot, a
@@ -382,6 +416,7 @@ async fn authenticate_and_decide(
     kind: AdmissionKind,
     slot: &mut Option<AdmissionSlot>,
     events: Option<&crate::connection_events::ConnectionEvents>,
+    addressed: Addressed,
 ) -> AdmissionOutcome {
     let arrived = std::time::Instant::now();
     // TT-2145: a null signature triple is a normal, anticipated input (spec
@@ -479,13 +514,30 @@ async fn authenticate_and_decide(
                 Some(reason.as_audit_str()),
             )
             .await;
-            record_denial(
-                events,
-                gateway_id,
-                &user_public_key,
-                session_digest.as_deref(),
-                reason.as_audit_str(),
-            );
+            if reason == RefusalReason::NotEntitled {
+                // TT-4234 (spec §B.22 point 5): what the user addressed and where the gateway leads.
+                if let Some(events) = events {
+                    events.not_entitled(
+                        gateway_id,
+                        &user_public_key,
+                        session_digest.as_deref(),
+                        crate::connection_events::Addresses::of_not_entitled(
+                            addressed.address,
+                            &gateway_rules(policy_store, gateway_id),
+                            addressed.assigned_vpn_ip,
+                        ),
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                }
+            } else {
+                record_denial(
+                    events,
+                    gateway_id,
+                    &user_public_key,
+                    session_digest.as_deref(),
+                    reason.as_audit_str(),
+                );
+            }
             return AdmissionOutcome::Refused(reason.as_wire_str());
         }
     };
@@ -602,11 +654,14 @@ pub fn handle_name_not_found(
         return false;
     };
     let session_digest = live_sessions::session_digest(&signed_message);
+    let assigned_vpn_ip =
+        lenient_assigned_vpn_ip(note.assigned_vpn_ip.as_ref(), "name_not_found note");
     events.name_not_found(
         &user_public_key,
         session_digest.as_deref(),
         &name,
         &domain,
+        assigned_vpn_ip.as_deref(),
         chrono::Utc::now().timestamp_millis(),
     )
 }
@@ -726,6 +781,16 @@ pub(crate) async fn handle_flow_admission_in_slot(
         AdmissionKind::Flow,
         slot,
         events,
+        Addressed {
+            // TT-4234: the dialled gateway address with the dialled port; none from an older node.
+            address: dialled.map(|dialled| {
+                (
+                    dialled.gateway_address.to_string(),
+                    Some(dialled.destination_port),
+                )
+            }),
+            assigned_vpn_ip: assigned_vpn_ip.clone(),
+        },
     )
     .await;
 
@@ -1046,6 +1111,14 @@ pub(crate) async fn handle_dns_admission_in_slot(
         AdmissionKind::Dns,
         slot,
         events,
+        Addressed {
+            // TT-4234: the looked-up hostname, without a port.
+            address: (!request.hostname.is_empty()).then(|| (request.hostname.clone(), None)),
+            assigned_vpn_ip: lenient_assigned_vpn_ip(
+                request.assigned_vpn_ip.as_ref(),
+                "DNS admission",
+            ),
+        },
     )
     .await;
 
@@ -1186,6 +1259,7 @@ mod tests {
             user_public_key: Some(public_key_hex.to_string()),
             signature: Some(crypto::sign_to_base64(signing_key, message.as_bytes())),
             signed_data: Some(BASE64.encode(message)),
+            assigned_vpn_ip: None,
         }
     }
 
@@ -2607,6 +2681,7 @@ mod tests {
             user_public_key: Some(device.public_key_hex.clone()),
             signature: Some(signature),
             signed_data: Some(BASE64.encode(signed)),
+            assigned_vpn_ip: None,
         }
     }
 
@@ -2660,7 +2735,7 @@ mod tests {
         let events = connection_events(dir.path()).await;
         let now = chrono::Utc::now().timestamp_millis();
         for name in ["a.acme.internal", "b.acme.internal", "c.acme.internal"] {
-            events.name_not_found("dev-A", None, name, "acme.internal", now);
+            events.name_not_found("dev-A", None, name, "acme.internal", None, now);
         }
         let ids = events.unlogged_name_reports();
         assert_eq!(ids.len(), 3);
@@ -2707,6 +2782,7 @@ mod tests {
                 None,
                 &format!("n{i}.acme.internal"),
                 "acme.internal",
+                None,
                 now,
             );
         }
@@ -3367,5 +3443,273 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.assigned_vpn_ip().as_deref(), Some("10.20.14.37"));
+    }
+
+    // --- TT-4234: the addresses of a refused device, the assigned IP of a name not found ---
+
+    /// The real admission path for a device the gateway's entitlement list does not hold, on a
+    /// gateway with `rules`.
+    struct Refusing {
+        store: PolicyStore,
+        audit_log: AuditLog,
+        events: crate::connection_events::ConnectionEvents,
+        device: crypto::KeyPair,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Refusing {
+        async fn new(rules: Vec<PortRule>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                store: store_with_rules("someone-elses-device-key", rules),
+                audit_log: AuditLog::new(dir.path().join("audit.log")),
+                events: connection_events(dir.path()).await,
+                device: crypto::generate_keypair(),
+                _dir: dir,
+            }
+        }
+
+        async fn look_up(&self, hostname: &str, assigned_vpn_ip: Option<serde_json::Value>) {
+            let response = handle_dns_admission_in_slot(
+                &self.store,
+                &self.audit_log,
+                DnsAdmissionRequest {
+                    assigned_vpn_ip,
+                    ..dns_admission_request(
+                        "gw-1",
+                        hostname,
+                        &self.device.signing_key,
+                        &self.device.public_key_hex,
+                        "session-nonce-1",
+                    )
+                },
+                &mut None,
+                Some(&self.events),
+            )
+            .await;
+            assert_eq!(response.unwrap().reason.as_deref(), Some("not_entitled"));
+        }
+
+        async fn dial(
+            &self,
+            gateway_address: &str,
+            destination_port: u16,
+            assigned_vpn_ip: Option<serde_json::Value>,
+        ) {
+            let request = with_dialled(
+                FlowAdmissionRequest {
+                    assigned_vpn_ip,
+                    ..admission_request(
+                        "gw-1",
+                        &self.device.signing_key,
+                        &self.device.public_key_hex,
+                        "session-nonce-1",
+                    )
+                },
+                "tcp",
+                gateway_address,
+                destination_port,
+            );
+            let response = handle_flow_admission_in_slot(
+                &self.store,
+                &self.audit_log,
+                &flow_table(),
+                request,
+                &mut None,
+                Some(&self.events),
+                None,
+            )
+            .await;
+            assert_eq!(response.reason.as_deref(), Some("not_entitled"));
+        }
+
+        fn reports(&self) -> Vec<serde_json::Value> {
+            queued(&self.events)
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect()
+        }
+    }
+
+    fn splunk_rules() -> Vec<PortRule> {
+        vec![
+            tcp(8443, "splunk-2.corp", 8089),
+            tcp(443, "splunk-1.corp", 8000),
+            port_rule(crate::dto::RuleTransport::Udp, 443, "splunk-1.corp", 8000),
+        ]
+    }
+
+    fn splunk_endpoints() -> serde_json::Value {
+        serde_json::json!([
+            {"internal_host": "splunk-1.corp", "internal_port": 8000},
+            {"internal_host": "splunk-2.corp", "internal_port": 8089}
+        ])
+    }
+
+    /// TT-4234 acceptance: a refused lookup reports the hostname without a port, the endpoints of
+    /// the gateway's rules and the assigned IP.
+    #[tokio::test]
+    async fn a_refused_lookup_reports_the_hostname_the_endpoints_and_the_assigned_ip() {
+        let refusing = Refusing::new(splunk_rules()).await;
+
+        refusing
+            .look_up("splunk.customer-c.internal", vpn_ip("10.20.14.37"))
+            .await;
+
+        let reports = refusing.reports();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report["reason"], "not_entitled");
+        assert_eq!(report["gateway_hostname"], "splunk.customer-c.internal");
+        assert!(report.get("destination_port").is_none(), "{report}");
+        assert!(report.get("transport").is_none(), "{report}");
+        assert_eq!(report["assigned_vpn_ip"], "10.20.14.37");
+        assert_eq!(report["internal_endpoints"], splunk_endpoints());
+        assert!(report.get("internal_endpoints_more").is_none(), "{report}");
+    }
+
+    /// TT-4234 acceptance: a refused flow to the Gateway IP on 443 in a new window reports that
+    /// address and port, and the endpoints of all the gateway's rules, not only the dialled one's.
+    #[tokio::test]
+    async fn a_refused_flow_reports_the_dialled_address_and_the_endpoints_of_all_rules() {
+        let refusing = Refusing::new(splunk_rules()).await;
+
+        refusing
+            .dial("10.99.0.4", 443, vpn_ip(" 10.20.14.37 "))
+            .await;
+
+        let reports = refusing.reports();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report["gateway_hostname"], "10.99.0.4");
+        assert_eq!(report["destination_port"], 443);
+        assert!(report.get("transport").is_none(), "{report}");
+        assert_eq!(report["assigned_vpn_ip"], "10.20.14.37");
+        assert_eq!(report["internal_endpoints"], splunk_endpoints());
+    }
+
+    /// TT-4234 acceptance: a refused lookup and then a refused flow in the window give one report,
+    /// and the follow-up carries the lookup's values too.
+    #[tokio::test]
+    async fn a_refused_lookup_then_a_refused_flow_are_one_report_with_the_lookups_values() {
+        let refusing = Refusing::new(splunk_rules()).await;
+
+        refusing
+            .look_up("splunk.customer-c.internal", vpn_ip("10.20.14.37"))
+            .await;
+        refusing.dial("10.99.0.4", 443, vpn_ip("10.20.14.38")).await;
+        refusing.dial("10.99.0.4", 8443, None).await;
+
+        let reports = refusing.reports();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let later =
+            chrono::Utc::now().timestamp_millis() + crate::connection_events::DENIAL_MAX_MS + 1_000;
+        let all = refusing.events.batch(later).events;
+        assert_eq!(all.len(), 2, "{all:?}");
+        let follow_up = serde_json::to_value(&all[1]).unwrap();
+        assert_eq!(follow_up["repeat_of"], reports[0]["report_id"]);
+        assert_eq!(follow_up["count"], 2);
+        assert_eq!(follow_up["gateway_hostname"], "splunk.customer-c.internal");
+        assert!(follow_up.get("destination_port").is_none(), "{follow_up}");
+        assert_eq!(follow_up["assigned_vpn_ip"], "10.20.14.37");
+        assert_eq!(follow_up["internal_endpoints"], splunk_endpoints());
+    }
+
+    /// TT-4234 acceptance: a node without `assigned_vpn_ip` - or with one that is no IP address -
+    /// is handled as before: refused, reported, the assigned IP left out.
+    #[tokio::test]
+    async fn a_refusal_without_a_usable_assigned_ip_leaves_it_out() {
+        for assigned_vpn_ip in [None, vpn_ip("not-an-ip"), Some(serde_json::json!(42))] {
+            let refusing = Refusing::new(splunk_rules()).await;
+            refusing
+                .look_up("splunk.customer-c.internal", assigned_vpn_ip)
+                .await;
+            let reports = refusing.reports();
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].get("assigned_vpn_ip").is_none(), "{reports:?}");
+            assert_eq!(reports[0]["gateway_hostname"], "splunk.customer-c.internal");
+        }
+    }
+
+    /// TT-4234: a DNS admission from a node before TT-4234 has no `assigned_vpn_ip` and still parses.
+    #[test]
+    fn a_dns_admission_without_assigned_vpn_ip_still_parses() {
+        let request: DnsAdmissionRequest = serde_json::from_value(serde_json::json!({
+            "correlation_id": "c-1",
+            "gateway_id": "gw-1",
+            "hostname": "crm.acme.internal",
+            "user_public_key": null,
+            "signature": null,
+            "signed_data": null
+        }))
+        .unwrap();
+        assert!(request.assigned_vpn_ip.is_none());
+    }
+
+    /// TT-4234: every other refusal reason carries no address.
+    #[tokio::test]
+    async fn another_refusal_reason_carries_no_address() {
+        let device = crypto::generate_keypair();
+        let dir = tempfile::tempdir().unwrap();
+        let events = connection_events(dir.path()).await;
+        let response = handle_dns_admission_in_slot(
+            &PolicyStore::new(),
+            &AuditLog::new(dir.path().join("audit.log")),
+            DnsAdmissionRequest {
+                assigned_vpn_ip: vpn_ip("10.20.14.37"),
+                ..dns_admission_request(
+                    "gw-1",
+                    "crm.acme.internal",
+                    &device.signing_key,
+                    &device.public_key_hex,
+                    "session-nonce-1",
+                )
+            },
+            &mut None,
+            Some(&events),
+        )
+        .await;
+        assert_eq!(response.unwrap().decision, "refuse");
+        let queued = queued(&events);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].reason.as_deref(), Some("no_policy_applied"));
+        assert_eq!(
+            queued[0].addresses,
+            crate::connection_events::Addresses::default()
+        );
+    }
+
+    /// TT-4234 acceptance: a `name_not_found` note's assigned IP is reported with it; one that is no
+    /// IP address is left out and the note is still reported.
+    #[tokio::test]
+    async fn a_name_not_found_note_reports_its_assigned_ip() {
+        let device = crypto::generate_keypair();
+        let signed = "session-nonce-1";
+        let signature = crypto::sign_to_base64(&device.signing_key, signed.as_bytes());
+        for (assigned_vpn_ip, expected) in [
+            (vpn_ip("10.20.14.37"), Some("10.20.14.37")),
+            (vpn_ip("not-an-ip"), None),
+            (None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let events = connection_events(dir.path()).await;
+            let note = NameNotFoundNote {
+                assigned_vpn_ip,
+                ..name_note(
+                    "crm.acme.internal",
+                    "acme.internal",
+                    &device,
+                    signed,
+                    signature.clone(),
+                )
+            };
+            assert!(handle_name_not_found(note, Some(&events)));
+            let report = serde_json::to_value(&queued(&events)[0]).unwrap();
+            assert_eq!(report["kind"], "name_not_found");
+            assert_eq!(
+                report.get("assigned_vpn_ip").and_then(|v| v.as_str()),
+                expected
+            );
+        }
     }
 }

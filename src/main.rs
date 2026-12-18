@@ -4378,6 +4378,7 @@ mod tests {
             Some("d1"),
             "crm.acme.internal",
             "acme.internal",
+            None,
             opened
         ));
         assert!(!events.name_not_found(
@@ -4385,6 +4386,7 @@ mod tests {
             Some("d1"),
             "crm.acme.internal",
             "acme.internal",
+            None,
             opened + 1_000
         ));
         let tunnel_manager = Mutex::new(TunnelManager::new(
@@ -6083,6 +6085,8 @@ mod tests {
             internal_port: Some(65_535),
             internal_ip: Some("255.255.255.255".to_string()),
             assigned_vpn_ip: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".to_string()),
+            internal_endpoints: None,
+            internal_endpoints_more: None,
         }
     }
 
