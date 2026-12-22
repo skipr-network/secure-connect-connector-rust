@@ -121,6 +121,15 @@ pub struct PolicyBundle {
     /// falls back to its pool for it too.
     #[serde(default, deserialize_with = "deserialize_gateway_address")]
     pub gateway_address: Option<std::net::Ipv4Addr>,
+    /// TT-4265: present (even empty) only for an Internal addresses gateway, which is then decided
+    /// by these rules alone - its `port_rules` and `endpoints` (sent empty) are not used. `None` for
+    /// a one-service gateway and from an Agent or Portal that predates address rules. See
+    /// `address_rules`.
+    #[serde(
+        default,
+        deserialize_with = "crate::address_rules::deserialize_address_rules"
+    )]
+    pub address_rules: Option<std::sync::Arc<crate::address_rules::AddressRules>>,
     pub entitlement_list: Vec<Entitlement>,
 }
 

@@ -68,6 +68,12 @@ pub const MAX_QUEUED: usize = 10_000;
 pub const MAX_PER_HEARTBEAT: usize = 200;
 /// The most denials held at once; a new one beyond that closes the oldest early (§B.22 point 3).
 pub const MAX_HELD_DENIALS: usize = 1_000;
+/// TT-4265 review: the most connections one session keeps open on one Internal addresses gateway,
+/// one per internal address, transport and port dialled. A flow past that belongs to the session's
+/// connection to the whole gateway instead (no rule, as for a node that sends no dialled identity),
+/// so a scan of many addresses and ports opens at most this many connections plus that one - the
+/// open list and the report queue stay bounded as the gateway's port rules bound them otherwise.
+pub const MAX_ADDRESS_CONNECTIONS: usize = 100;
 /// The most `name_not_found` windows held at once, a pool apart from the denial windows (§B.22
 /// point 9). When all are open, a note that would open another is dropped and counted for the
 /// local audit log: no window is closed early, so repeats stay collapsed and the Audit Trail does
@@ -153,10 +159,17 @@ impl Observation {
 /// bundle names it (`TCP`, `UDP` or `TCP_UDP`) and its external port. A TCP+UDP rule is one
 /// service, so its TCP and UDP flows share one connection; a TCP rule and a UDP rule on the same
 /// port are two.
+///
+/// TT-4265: for an Internal addresses gateway the key also holds the internal address dialled - its
+/// flows have no shared rule, and each internal address reached is its own connection, so SSH to
+/// 10.6.20.30 and then 10.6.20.31 in one session is two connections. Absent for a port rule, so a
+/// connection saved before is read as before.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RuleKey {
     pub transport: String,
     pub external_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_address: Option<String>,
 }
 
 impl RuleKey {
@@ -164,6 +177,16 @@ impl RuleKey {
         Self {
             transport: rule.transport.as_wire().to_string(),
             external_port: rule.external_port,
+            internal_address: None,
+        }
+    }
+
+    /// TT-4265: a flow to an Internal addresses gateway, by what it dialled.
+    pub fn of_address(dialled: crate::flow_table::Dialled) -> Self {
+        Self {
+            transport: dialled.transport.as_report_str().to_string(),
+            external_port: dialled.destination_port,
+            internal_address: Some(dialled.gateway_address.to_string()),
         }
     }
 }
@@ -276,7 +299,8 @@ impl Addresses {
         let host_is_a_name =
             |rule: &PortRule| rule.internal_host.parse::<std::net::IpAddr>().is_err();
         Self {
-            gateway_hostname: Some(gateway_hostname.to_string()),
+            // TT-4265: an Internal addresses gateway has no hostname (sent as ""): left out.
+            gateway_hostname: Some(gateway_hostname.to_string()).filter(|name| !name.is_empty()),
             transport: dialled.map(|dialled| dialled.transport.as_report_str().to_string()),
             destination_port: dialled.map(|dialled| dialled.destination_port),
             internal_host: rule.map(|rule| rule.internal_host.clone()),
@@ -410,7 +434,9 @@ pub struct OpenConnection {
     pub node_id: String,
     pub established_at: i64,
     establishment: Establishment,
-    /// The port rule it is keyed by; `None` for a flow without the dialled identity, and in a
+    /// The port rule it is keyed by, or for an Internal addresses gateway the internal address,
+    /// transport and port dialled; `None` for a flow without the dialled identity, for a session's
+    /// connection to a whole Internal addresses gateway past `MAX_ADDRESS_CONNECTIONS`, and in a
     /// connection saved before connections were per port rule (ended at start anyway).
     #[serde(default)]
     pub rule: Option<RuleKey>,
@@ -571,6 +597,33 @@ impl State {
         self.lost.as_ref().map_or(0, |lost| lost.count)
     }
 
+    /// TT-4265 review: the connection a flow to an Internal addresses gateway belongs to - the one of
+    /// the address it dialled (`Some(rule)`) when that is open already or the session has fewer than
+    /// [`MAX_ADDRESS_CONNECTIONS`] such connections open on the gateway, otherwise the session's
+    /// connection to the whole gateway (`None`).
+    pub fn address_connection(
+        &self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        rule: RuleKey,
+    ) -> Option<RuleKey> {
+        let of_session = |c: &&OpenConnection| {
+            c.gateway_id == gateway_id
+                && c.device_public_key == device_public_key
+                && c.session_digest.as_deref() == session_digest
+        };
+        let mut by_address = 0;
+        for connection in self.open.iter().filter(of_session) {
+            match &connection.rule {
+                Some(open) if *open == rule => return Some(rule),
+                Some(open) if open.internal_address.is_some() => by_address += 1,
+                _ => {}
+            }
+        }
+        (by_address < MAX_ADDRESS_CONNECTIONS).then_some(rule)
+    }
+
     /// A flow of this connection key was admitted and entered in the flow table, served by its port
     /// rule (or without the dialled identity, by no rule). Opens a connection, and queues its
     /// establishment with the flow's addresses, when none of this key is open; otherwise only
@@ -686,7 +739,7 @@ impl State {
         device_public_key: &str,
         session_digest: Option<&str>,
         reason: &str,
-        addresses: Addresses,
+        mut addresses: Addresses,
         now_ms: i64,
     ) -> bool {
         // One window per device, gateway and reason (TT-2250 "Collect repeated denials"), and for
@@ -694,14 +747,47 @@ impl State {
         // not split the window. A `not_entitled` refusal's addresses are no part of its key: what
         // was dialled does not split it (TT-4234). A window already due closes first, so this
         // refusal opens a new one and is queued at once.
+        // TT-4265: an Internal addresses gateway's refusal carries the dialled internal address,
+        // which splits its window too; a port rule's `port_not_open` carries none, so its windows
+        // are as before.
         let by_port = reason == REASON_PORT_NOT_OPEN;
+        // TT-4265 review: like its connections, a device's `port_not_open` windows per internal address on one gateway
+        // are capped - past `MAX_ADDRESS_CONNECTIONS` open ones, a refusal to another address or port joins the
+        // device's one window for the whole gateway, which names none, so probing many addresses queues a bounded
+        // number of reports.
+        if by_port && addresses.internal_host.is_some() {
+            let same = |h: &HeldDenial| {
+                h.gateway_id == gateway_id
+                    && h.device_public_key == device_public_key
+                    && h.reason == reason
+            };
+            let open_here = self.held.iter().any(|h| {
+                same(h)
+                    && h.addresses.transport == addresses.transport
+                    && h.addresses.destination_port == addresses.destination_port
+                    && h.addresses.internal_host == addresses.internal_host
+            });
+            let by_address = self
+                .held
+                .iter()
+                .filter(|h| same(h) && h.addresses.internal_host.is_some())
+                .count();
+            if !open_here && by_address >= MAX_ADDRESS_CONNECTIONS {
+                addresses.transport = None;
+                addresses.destination_port = None;
+                addresses.internal_host = None;
+                addresses.internal_port = None;
+                addresses.internal_ip = None;
+            }
+        }
         let in_window = |h: &HeldDenial| {
             h.gateway_id == gateway_id
                 && h.device_public_key == device_public_key
                 && h.reason == reason
                 && (!by_port
                     || (h.addresses.transport == addresses.transport
-                        && h.addresses.destination_port == addresses.destination_port))
+                        && h.addresses.destination_port == addresses.destination_port
+                        && h.addresses.internal_host == addresses.internal_host))
         };
         if let Some(index) = self.held.iter().position(in_window)
             && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
@@ -1518,6 +1604,19 @@ impl ConnectionEvents {
         self.update(|state| state.flow_admitted(flow, now_ms))
     }
 
+    /// See [`State::address_connection`]. Asked before the flow-table lock is taken, never under it.
+    pub fn address_connection(
+        &self,
+        gateway_id: &str,
+        device_public_key: &str,
+        session_digest: Option<&str>,
+        rule: RuleKey,
+    ) -> Option<RuleKey> {
+        self.lock()
+            .state
+            .address_connection(gateway_id, device_public_key, session_digest, rule)
+    }
+
     /// See [`State::port_not_open`]. Memory only, like [`ConnectionEvents::denied`].
     pub fn port_not_open(
         &self,
@@ -1838,6 +1937,7 @@ mod tests {
         RuleKey {
             transport: transport.to_string(),
             external_port,
+            internal_address: None,
         }
     }
 
@@ -3670,5 +3770,93 @@ mod tests {
             let bytes = serde_json::to_vec(report).unwrap().len();
             assert!(bytes <= 2_300, "{bytes} bytes");
         }
+    }
+
+    /// TT-4265 review: past `MAX_ADDRESS_CONNECTIONS` open address connections, a session's next
+    /// address belongs to its connection to the whole gateway; one already open keeps its own, and
+    /// another session or gateway counts on its own.
+    #[test]
+    fn a_sessions_address_connections_are_capped() {
+        let address_rule = |i: usize| RuleKey {
+            transport: "TCP".to_string(),
+            external_port: 22,
+            internal_address: Some(format!("10.6.{}.{}", i / 250, i % 250)),
+        };
+        let mut state = State::default();
+        for i in 0..MAX_ADDRESS_CONNECTIONS {
+            let rule = state
+                .address_connection("gw-1", "dev-A", Some("d1"), address_rule(i))
+                .expect("under the cap");
+            state.flow_admitted(&flow("gw-1", "dev-A", Some("d1"), Some(rule), "node-1"), T0);
+        }
+        // A port rule's connection does not count.
+        state.flow_admitted(
+            &flow(
+                "gw-1",
+                "dev-A",
+                Some("d1"),
+                Some(RuleKey {
+                    transport: "TCP".to_string(),
+                    external_port: 443,
+                    internal_address: None,
+                }),
+                "node-1",
+            ),
+            T0,
+        );
+
+        let next = address_rule(MAX_ADDRESS_CONNECTIONS);
+        assert_eq!(
+            state.address_connection("gw-1", "dev-A", Some("d1"), next.clone()),
+            None
+        );
+        assert_eq!(
+            state.address_connection("gw-1", "dev-A", Some("d1"), address_rule(0)),
+            Some(address_rule(0)),
+            "an open one keeps its own"
+        );
+        for (gateway, device, digest) in [
+            ("gw-2", "dev-A", Some("d1")),
+            ("gw-1", "dev-B", Some("d1")),
+            ("gw-1", "dev-A", Some("d2")),
+        ] {
+            assert_eq!(
+                state.address_connection(gateway, device, digest, next.clone()),
+                Some(next.clone()),
+                "{gateway} {device} {digest:?}"
+            );
+        }
+    }
+
+    /// TT-4265 review: refusals to many internal addresses on one gateway open at most
+    /// `MAX_ADDRESS_CONNECTIONS` windows of their own; the rest share one window for the gateway,
+    /// which names no address or port, so a probe queues a bounded number of reports.
+    #[test]
+    fn a_devices_address_refusal_windows_are_capped() {
+        let refused = |i: usize| Addresses {
+            transport: Some("TCP".to_string()),
+            destination_port: Some(22),
+            internal_host: Some(format!("10.6.{}.{}", i / 250, i % 250)),
+            internal_port: Some(22),
+            ..Addresses::default()
+        };
+        let mut state = State::default();
+        let mut queued = 0;
+        for i in 0..MAX_ADDRESS_CONNECTIONS + 50 {
+            if state.port_not_open("gw-1", "dev-A", Some("d1"), refused(i), T0 + i as i64) {
+                queued += 1;
+            }
+        }
+        assert_eq!(queued, MAX_ADDRESS_CONNECTIONS + 1);
+        let gateway_wide: Vec<&ConnectionEvent> = state
+            .queued()
+            .iter()
+            .filter(|e| e.addresses.internal_host.is_none())
+            .collect();
+        assert_eq!(gateway_wide.len(), 1);
+        assert_eq!(gateway_wide[0].addresses.destination_port, None);
+        // An address with a window of its own keeps it; another device has its own windows.
+        assert!(!state.port_not_open("gw-1", "dev-A", Some("d1"), refused(0), T0 + 500));
+        assert!(state.port_not_open("gw-1", "dev-B", Some("d1"), refused(500), T0 + 500));
     }
 }

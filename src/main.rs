@@ -1,4 +1,5 @@
 mod access;
+mod address_rules;
 mod admission_poller;
 mod agent_directory;
 mod audit;
@@ -1106,7 +1107,7 @@ fn reconcile_dropped_entitlements_by_connection(
                 table.evict_gateway_device_flows(&old_bundle.gateway_id, device_public_key);
             for flow in &evicted_flows {
                 let rule = match &flow.served_by {
-                    flow_table::ServedBy::NoDialledIdentity => None,
+                    flow_table::ServedBy::NoDialledIdentity | flow_table::ServedBy::Gateway => None,
                     flow_table::ServedBy::Rule(rule) => Some(rule.clone()),
                     flow_table::ServedBy::NoRule => continue,
                 };
@@ -1181,6 +1182,7 @@ fn bundle_audit_events(
             bundle.hostname.clone(),
             bundle.rules(),
             bundle.gateway_address,
+            bundle.address_rules.clone(),
         )
     };
     let mut events = Vec::new();
@@ -1195,6 +1197,7 @@ fn bundle_audit_events(
                 hostname: bundle.hostname.clone(),
                 port_rules: bundle.rules(),
                 gateway_address: bundle.gateway_address,
+                address_rules: bundle.address_rules.clone(),
             });
         }
         events.push(AuditEvent::EntitlementListReceived {
@@ -1319,15 +1322,25 @@ fn reconcile_endpoint_changes_serving(
     let mut events = Vec::new();
     let mut newly_served = Vec::new();
     for bundle in new_bundles {
-        let (ended, served) = table.update_rules_serving(&bundle.gateway_id, &bundle.rules());
-        newly_served.extend(served);
+        // TT-4265: an Internal addresses gateway is served by its address rules alone.
+        let ended = match &bundle.address_rules {
+            Some(address_rules) => {
+                table.update_address_rules(&bundle.gateway_id, address_rules.clone())
+            }
+            None => {
+                let (ended, served) =
+                    table.update_rules_serving(&bundle.gateway_id, &bundle.rules());
+                newly_served.extend(served);
+                ended
+            }
+        };
         if ended.is_empty() {
             continue;
         }
         info!(
             gateway_id = %bundle.gateway_id,
             flows_ended = ended.len(),
-            "port rule removed: ended the open flow(s) it served"
+            "rule removed: ended the open flow(s) it served"
         );
         events.push(AuditEvent::FlowsEndedByRuleChange {
             gateway_id: bundle.gateway_id.clone(),
@@ -3752,6 +3765,7 @@ mod tests {
                 ],
                 port_rules: None,
                 gateway_address: None,
+                address_rules: None,
                 entitlement_list: vec![],
             },
             PolicyBundle {
@@ -3765,6 +3779,7 @@ mod tests {
                 }],
                 port_rules: None,
                 gateway_address: None,
+                address_rules: None,
                 entitlement_list: vec![],
             },
         ];
@@ -3825,6 +3840,7 @@ mod tests {
                 .collect(),
             port_rules: None,
             gateway_address: None,
+            address_rules: None,
             entitlement_list: vec![],
         }
     }
@@ -4799,6 +4815,7 @@ mod tests {
             endpoints: vec![],
             port_rules: None,
             gateway_address: None,
+            address_rules: None,
             entitlement_list: entitled_device_keys
                 .iter()
                 .map(|key| Entitlement {
@@ -5046,6 +5063,7 @@ mod tests {
                     internal_port: 8443,
                 }],
                 gateway_address: None,
+                address_rules: None,
             }
         );
         let received = events_named(&events, "entitlement_list_received");
@@ -6530,6 +6548,7 @@ mod tests {
                         rule: Some(RuleKey {
                             transport: "TCP".to_string(),
                             external_port: port,
+                            internal_address: None,
                         }),
                     },
                     user_id: "u-1".to_string(),
@@ -6620,6 +6639,7 @@ mod tests {
                     rule: Some(RuleKey {
                         transport: "TCP".to_string(),
                         external_port: 443,
+                        internal_address: None,
                     }),
                 },
                 user_id: "u-1".to_string(),
@@ -6783,6 +6803,113 @@ mod tests {
         assert_eq!(
             established.addresses.assigned_vpn_ip.as_deref(),
             Some("10.8.0.2")
+        );
+    }
+
+    /// TT-4265: an Internal addresses gateway's bundle as the Portal sends it.
+    fn address_bundle(rules: serde_json::Value) -> PolicyBundle {
+        serde_json::from_value(serde_json::json!({
+            "gateway_id": "gw-1", "location": "Ashburn", "hostname": "", "access_mode": "SELECTED",
+            "endpoints": [], "port_rules": [], "address_rules": rules,
+            "entitlement_list": [{"user_id": "u-1", "device_public_key": "dev-A"}]
+        }))
+        .unwrap()
+    }
+
+    fn admit_dialled_address(
+        table: &std::sync::Mutex<FlowTable>,
+        port: u16,
+        address: [u8; 4],
+        destination_port: u16,
+    ) {
+        let dialled = Dialled {
+            transport: flow_table::Transport::Tcp,
+            gateway_address: std::net::Ipv4Addr::from(address),
+            destination_port,
+        };
+        admit_in_session(
+            table,
+            port,
+            Some(dialled),
+            vec![flow_table::dialled_rule(dialled)],
+            "d1",
+        );
+    }
+
+    /// TT-4265 (TT-4261 AC "Revocation"): at the heartbeat after a rule is deleted, the open flows it
+    /// alone allowed end - audited as a rule change - and the others stay; an unchanged heartbeat
+    /// ends nothing, although the bundle's port rules are empty.
+    #[test]
+    fn a_heartbeat_ends_only_the_flows_its_address_rules_no_longer_allow() {
+        let table = std::sync::Mutex::new(FlowTable::new());
+        admit_dialled_address(&table, 40001, [10, 6, 20, 30], 22);
+        admit_dialled_address(&table, 40002, [10, 20, 6, 1], 443);
+        let both = address_bundle(serde_json::json!([
+            {"addresses": ["10.6.20.1-10.6.20.254"], "transport": "TCP", "ports": ["22"]},
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443"]}
+        ]));
+
+        let unchanged = reconcile_endpoint_changes(&table, std::slice::from_ref(&both));
+        assert!(unchanged.is_empty(), "{unchanged:?}");
+        assert_eq!(table.lock().unwrap().flow_count(), 2);
+
+        let one_left = address_bundle(serde_json::json!([
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443"]}
+        ]));
+        let events = reconcile_endpoint_changes(&table, std::slice::from_ref(&one_left));
+
+        assert_eq!(table.lock().unwrap().flow_count(), 1);
+        match events.as_slice() {
+            [
+                AuditEvent::FlowsEndedByRuleChange {
+                    gateway_id,
+                    flows_ended,
+                    flows,
+                },
+            ] => {
+                assert_eq!(gateway_id, "gw-1");
+                assert_eq!(*flows_ended, 1);
+                assert_eq!(flows[0].flow_id, "flow-40001");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// TT-4265 (spec §B.10): a change of an Internal addresses gateway's rules is a new configuration -
+    /// its `policy_bundle_applied` entry carries the rules as enforced.
+    #[test]
+    fn an_address_rule_change_is_audited_as_a_new_configuration() {
+        let before = address_bundle(serde_json::json!([
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443"]}
+        ]));
+        let after = address_bundle(serde_json::json!([
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443", "22"]}
+        ]));
+
+        let same = bundle_audit_events(
+            Some(std::slice::from_ref(&before)),
+            std::slice::from_ref(&before),
+        );
+        let changed = bundle_audit_events(
+            Some(std::slice::from_ref(&before)),
+            std::slice::from_ref(&after),
+        );
+
+        assert!(
+            !same
+                .iter()
+                .any(|e| matches!(e, AuditEvent::PolicyBundleApplied { .. }))
+        );
+        let applied = changed
+            .iter()
+            .find(|e| matches!(e, AuditEvent::PolicyBundleApplied { .. }))
+            .expect("applied");
+        let json = serde_json::to_value(applied).unwrap();
+        assert_eq!(json["address_rules"]["rule_count"], 1, "{json}");
+        assert_eq!(
+            json["address_rules"]["sha256"].as_str().map(str::len),
+            Some(64),
+            "{json}"
         );
     }
 }

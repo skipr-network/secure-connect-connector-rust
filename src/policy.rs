@@ -124,6 +124,25 @@ impl PolicyStore {
         ))
     }
 
+    /// TT-4265 review: the address rules the current policy gives `gateway_id` - `None` when it
+    /// does not list the gateway, `Some(None)` for a gateway of port rules. The policy is replaced
+    /// before the flow table takes a heartbeat's rules, so an admission checked against this under
+    /// the flow-table lock is never refused by rules that heartbeat already replaced; the table's
+    /// update then re-checks every flow it holds.
+    pub fn gateway_address_rules(
+        &self,
+        gateway_id: &str,
+    ) -> Option<Option<std::sync::Arc<crate::address_rules::AddressRules>>> {
+        self.state
+            .read()
+            .expect("policy store lock poisoned")
+            .as_ref()?
+            .policy_bundles
+            .iter()
+            .find(|bundle| bundle.gateway_id == gateway_id)
+            .map(|bundle| bundle.address_rules.clone())
+    }
+
     /// A snapshot of the currently applied policy state, or `None` if no
     /// verified, non-expired package has ever been successfully applied.
     /// Called by `access::decide_access_at` on every flow-admission check.

@@ -28,6 +28,9 @@ pub enum AccessDecision {
         rules: Vec<PortRule>,
         /// TT-4064: the gateway's hostname in the bundle that admitted it, for its connection event.
         gateway_hostname: String,
+        /// TT-4265: the address rules of an Internal addresses gateway, from the same bundle; `None`
+        /// for a one-service gateway. A flow is admitted only when one of them allows it.
+        address_rules: Option<std::sync::Arc<crate::address_rules::AddressRules>>,
     },
     /// The device is not on the gateway's entitlement list (`RefusalReason::NotEntitled`), with the
     /// gateway's port rules in the bundle that refused it: where the gateway leads, for the report
@@ -188,6 +191,7 @@ fn decide_access_at(
             user_id: entitlement.user_id.clone(),
             rules: bundle.rules(),
             gateway_hostname: bundle.hostname.clone(),
+            address_rules: bundle.address_rules.clone(),
         },
         None => AccessDecision::NotEntitled {
             rules: bundle.rules(),
@@ -213,6 +217,7 @@ mod tests {
             }],
             port_rules: None,
             gateway_address: None,
+            address_rules: None,
             entitlement_list: entitlements,
         }
     }
@@ -278,6 +283,7 @@ mod tests {
                     internal_port: 443,
                 }],
                 gateway_hostname: "crm.internal.example.com".to_string(),
+                address_rules: None,
             }
         );
     }
@@ -477,6 +483,7 @@ mod tests {
                     internal_port: 443,
                 }],
                 gateway_hostname: "crm.internal.example.com".to_string(),
+                address_rules: None,
             }
         );
         let entry: serde_json::Value = serde_json::from_str(
