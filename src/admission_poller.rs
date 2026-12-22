@@ -1577,6 +1577,7 @@ mod tests {
                     endpoints: vec![],
                     port_rules: None,
                     gateway_address: None,
+                    address_rules: None,
                     entitlement_list: vec![crate::dto::Entitlement {
                         user_id: "u-1".to_string(),
                         device_public_key: Some(device.public_key_hex.clone()),

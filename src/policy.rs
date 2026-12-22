@@ -127,6 +127,21 @@ impl PolicyStore {
     /// A snapshot of the currently applied policy state, or `None` if no
     /// verified, non-expired package has ever been successfully applied.
     /// Called by `access::decide_access_at` on every flow-admission check.
+    /// TT-4265 review: whether the current policy still lists `gateway_id`, without cloning it - an
+    /// admission checks this under the flow-table lock, after a heartbeat may have removed the gateway.
+    pub fn has_gateway(&self, gateway_id: &str) -> bool {
+        self.state
+            .read()
+            .expect("policy store lock poisoned")
+            .as_ref()
+            .is_some_and(|state| {
+                state
+                    .policy_bundles
+                    .iter()
+                    .any(|bundle| bundle.gateway_id == gateway_id)
+            })
+    }
+
     pub fn current(&self) -> Option<PolicyState> {
         self.state
             .read()

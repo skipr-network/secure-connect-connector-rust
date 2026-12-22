@@ -150,6 +150,12 @@ enum Recorded {
     /// TT-3770: a heartbeat accepted a snapshot without this flow's session between its lease check
     /// and here - that heartbeat's reconcile has already run, so admitting it now would outlive it.
     SessionEnded,
+    /// TT-4265: a heartbeat applied address rules that no longer allow this flow between its check
+    /// at admission and here - that heartbeat's reconcile has already run, so it is refused.
+    AddressRuleRemoved,
+    /// TT-4265 review: a heartbeat removed the gateway between the decision and here - its reconcile
+    /// has already ended the gateway's flows, so this one is refused as an unknown gateway.
+    GatewayRemoved,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -250,6 +256,9 @@ enum AdmissionOutcome {
         rules: Vec<PortRule>,
         /// TT-4064: the gateway's hostname in the bundle that admitted it.
         gateway_hostname: String,
+        /// TT-4265: the gateway's address rules in the bundle that admitted it, if it is an
+        /// Internal addresses gateway - the flow was checked against them already.
+        address_rules: Option<Arc<crate::address_rules::AddressRules>>,
         /// TT-3770: the digest of the session token the signed data carried, if any.
         session_digest: Option<String>,
         /// TT-3893: the latest moment the flow may still be recorded - `ADMISSION_DEADLINE` after it
@@ -272,7 +281,15 @@ struct Addressed {
     /// The looked-up hostname with no port, or the dialled gateway address with the dialled port.
     address: Option<(String, Option<u16>)>,
     assigned_vpn_ip: Option<String>,
+    /// TT-4265: a flow's dialled identity, which an Internal addresses gateway's rules decide on.
+    /// `None` for a DNS admission and from a node that predates the identity.
+    dialled: Option<Dialled>,
 }
+
+/// TT-4265: the local audit reason of a flow to an Internal addresses gateway that no address rule
+/// allows - also when the node sent no dialled identity to decide on. On the wire it is
+/// `not_entitled`: the four-value vocabulary of the TT-1732 contract has no other fit.
+pub(crate) const REASON_NO_MATCHING_ADDRESS_RULE: &str = "no_matching_address_rule";
 
 /// Which admission the lease check is for: a flow waits up to `flow_wait` for a fresher snapshot, a
 /// DNS check up to the shorter `dns_wait`, below the node's DNS admission timeout.
@@ -523,12 +540,18 @@ async fn authenticate_and_decide(
     // TT-3770: the session the signed data was made for; TT-2250 reports it with a denial too.
     let session_digest = live_sessions::session_digest(&signed_message);
     let decision = decide_access(policy_store, gateway_id, &user_public_key);
-    let (rules, user_id, gateway_hostname) = match &decision {
+    let (rules, user_id, gateway_hostname, address_rules) = match &decision {
         AccessDecision::Allowed {
             rules,
             user_id,
             gateway_hostname,
-        } => (rules.clone(), user_id.clone(), gateway_hostname.clone()),
+            address_rules,
+        } => (
+            rules.clone(),
+            user_id.clone(),
+            gateway_hostname.clone(),
+            address_rules.clone(),
+        ),
         AccessDecision::NotEntitled { rules } => {
             let reason = RefusalReason::NotEntitled;
             record_access_decision(
@@ -577,6 +600,46 @@ async fn authenticate_and_decide(
         }
     };
 
+    // TT-4265: an Internal addresses gateway admits a flow only when one of its rules allows the
+    // dialled address, transport and port - refused here, at admission, before the lease check so a
+    // refused flow never costs a heartbeat. No dialled identity (an older node) leaves nothing to
+    // decide on: refused too (fail closed).
+    // Review finding: an Internal addresses gateway has no name, so no DNS admission is ever for it;
+    // one that arrives anyway is refused rather than answered without any rule checked.
+    if kind == AdmissionKind::Dns && address_rules.is_some() {
+        record_access_decision(
+            audit_log,
+            gateway_id,
+            &user_public_key,
+            &decision,
+            Some(REASON_NO_MATCHING_ADDRESS_RULE),
+        )
+        .await;
+        return AdmissionOutcome::Refused(RefusalReason::NotEntitled.as_wire_str());
+    }
+    if kind == AdmissionKind::Flow
+        && let Some(address_rules) = &address_rules
+        && !addressed.dialled.is_some_and(|dialled| {
+            address_rules.allows(
+                dialled.transport,
+                dialled.gateway_address,
+                dialled.destination_port,
+            )
+        })
+    {
+        refuse_by_address_rules(
+            audit_log,
+            events,
+            gateway_id,
+            &user_public_key,
+            session_digest.as_deref(),
+            addressed.dialled,
+            addressed.assigned_vpn_ip,
+        )
+        .await;
+        return AdmissionOutcome::Refused(RefusalReason::NotEntitled.as_wire_str());
+    }
+
     // TT-3770 (spec §B.9 point 1): with the Zero Trust module on, the proof counts only while the
     // lease of the session it was signed for lives. Checked after the entitlement, so an unknown
     // digest only ever costs a heartbeat for a key that is entitled; audited once decided.
@@ -610,6 +673,7 @@ async fn authenticate_and_decide(
                 user_id,
                 rules,
                 gateway_hostname,
+                address_rules,
                 session_digest,
                 admit_by: arrived + admission_deadline(),
             }
@@ -633,6 +697,52 @@ async fn authenticate_and_decide(
             AdmissionOutcome::Refused(lease_wire_reason(reason))
         }
         LeaseOutcome::Undecided(reason) => AdmissionOutcome::Undecided(reason),
+    }
+}
+
+/// TT-4265: records a flow no address rule of its Internal addresses gateway allows - the local audit
+/// entry and a `port_not_open` denial with the dialled internal address and port (spec §B.22 point 3;
+/// TT-4248 refines how the Portal shows it). Without a dialled identity there is nothing to report
+/// but the audit entry.
+async fn refuse_by_address_rules(
+    audit_log: &AuditLog,
+    events: Option<&crate::connection_events::ConnectionEvents>,
+    gateway_id: &str,
+    device_public_key: &str,
+    session_digest: Option<&str>,
+    dialled: Option<Dialled>,
+    assigned_vpn_ip: Option<String>,
+) {
+    if dialled.is_none() {
+        tracing::warn!(%gateway_id, "refused a flow to an Internal addresses gateway: the node sent no dialled address to decide on");
+    }
+    if let Err(error) = audit_log
+        .record(AuditEvent::AccessRefused {
+            gateway_id: gateway_id.to_string(),
+            device_public_key: device_public_key.to_string(),
+            reason: REASON_NO_MATCHING_ADDRESS_RULE.to_string(),
+        })
+        .await
+    {
+        tracing::error!(%error, "failed to write address-rule refusal audit entry");
+    }
+    if let (Some(events), Some(dialled)) = (events, dialled) {
+        let mut addresses = crate::connection_events::Addresses::of_flow(
+            "",
+            Some(dialled),
+            None,
+            None,
+            assigned_vpn_ip,
+        );
+        addresses.internal_host = Some(dialled.gateway_address.to_string());
+        addresses.internal_port = Some(dialled.destination_port);
+        events.port_not_open(
+            gateway_id,
+            device_public_key,
+            session_digest,
+            addresses,
+            chrono::Utc::now().timestamp_millis(),
+        );
     }
 }
 
@@ -819,6 +929,7 @@ pub(crate) async fn handle_flow_admission_in_slot(
                 )
             }),
             assigned_vpn_ip: assigned_vpn_ip.clone(),
+            dialled,
         },
     )
     .await;
@@ -829,6 +940,7 @@ pub(crate) async fn handle_flow_admission_in_slot(
             user_id,
             rules,
             gateway_hostname,
+            address_rules,
             session_digest,
             admit_by,
         } => {
@@ -850,15 +962,44 @@ pub(crate) async fn handle_flow_admission_in_slot(
             // TT-2514: the rule this flow's packets will be forwarded by, named in the log below.
             let admitted_device_key = device_public_key.clone();
             let admitted_session = session_digest.clone();
-            let (recorded, rule, port_open) = {
+            let (recorded, rule, port_open, address_gateway) = {
                 let mut table = flow_table.lock().expect("flow table lock poisoned");
                 // TT-2514 review: a heartbeat may have changed the gateway's rules since they were
                 // read above. Those it applied are taken here, under the lock `update_rules` holds,
                 // so this flow is never admitted by a rule that heartbeat removed.
-                let rules = table
-                    .current_rules(&request.gateway_id)
-                    .map(<[PortRule]>::to_vec)
-                    .unwrap_or(rules);
+                // TT-4265: likewise the address rules of an Internal addresses gateway. An allowed
+                // flow is forwarded to the address and port it dialled, unchanged: its one rule says
+                // so, and the rest of the forwarding path (source port, replies) is the port rules'.
+                // The gateway's type is the table's too when the table knows the gateway: one that a
+                // heartbeat turned from one kind into the other is decided by its new rules, never by
+                // the old kind's (review finding). Only a gateway no heartbeat has applied yet takes
+                // the decision's view.
+                let gateway_removed = !policy_store.has_gateway(&request.gateway_id);
+                let address_rules = match (
+                    table.current_address_rules(&request.gateway_id),
+                    table.current_rules(&request.gateway_id).is_some(),
+                ) {
+                    (Some(current), _) => Some(current),
+                    (None, true) => None,
+                    (None, false) => address_rules,
+                };
+                let still_allowed = match (&address_rules, dialled) {
+                    (None, _) => true,
+                    (Some(address_rules), Some(dialled)) => address_rules.allows(
+                        dialled.transport,
+                        dialled.gateway_address,
+                        dialled.destination_port,
+                    ),
+                    (Some(_), None) => false,
+                };
+                let rules = match (&address_rules, dialled) {
+                    (Some(_), Some(dialled)) => vec![crate::flow_table::dialled_rule(dialled)],
+                    (Some(_), None) => Vec::new(),
+                    (None, _) => table
+                        .current_rules(&request.gateway_id)
+                        .map(<[PortRule]>::to_vec)
+                        .unwrap_or(rules),
+                };
                 let rule = dialled.map(|dialled| {
                     crate::flow_table::matching_rule(
                         &rules,
@@ -880,6 +1021,10 @@ pub(crate) async fn handle_flow_admission_in_slot(
                 // inserted before that reconcile (which then ends it) or refused here.
                 let recorded = if std::time::Instant::now() > admit_by {
                     Recorded::PastDeadline
+                } else if gateway_removed {
+                    Recorded::GatewayRemoved
+                } else if !still_allowed {
+                    Recorded::AddressRuleRemoved
                 } else if table.was_recently_released(&request.flow_id) {
                     Recorded::AlreadyReleased
                 } else if !policy_store
@@ -888,26 +1033,38 @@ pub(crate) async fn handle_flow_admission_in_slot(
                 {
                     Recorded::SessionEnded
                 } else {
-                    table.admit_session_flow(
-                        request.node_id.clone(),
-                        request.port,
-                        dialled,
-                        request.gateway_id.clone(),
-                        request.flow_id.clone(),
-                        device_public_key,
-                        rules,
-                        crate::flow_table::FlowSession {
-                            session_digest,
-                            user_id: user_id.clone(),
-                            assigned_vpn_ip: assigned_vpn_ip.clone(),
-                        },
-                    );
+                    let session = crate::flow_table::FlowSession {
+                        session_digest,
+                        user_id: user_id.clone(),
+                        assigned_vpn_ip: assigned_vpn_ip.clone(),
+                    };
+                    match (&address_rules, dialled) {
+                        (Some(_), Some(dialled)) => table.admit_address_flow(
+                            request.node_id.clone(),
+                            request.port,
+                            dialled,
+                            request.gateway_id.clone(),
+                            request.flow_id.clone(),
+                            device_public_key,
+                            session,
+                        ),
+                        _ => table.admit_session_flow(
+                            request.node_id.clone(),
+                            request.port,
+                            dialled,
+                            request.gateway_id.clone(),
+                            request.flow_id.clone(),
+                            device_public_key,
+                            rules,
+                            session,
+                        ),
+                    }
                     match dialled {
                         Some(_) => Recorded::Admitted,
                         None => Recorded::AdmittedWithoutDialledIdentity,
                     }
                 };
-                (recorded, rule, port_open)
+                (recorded, rule, port_open, address_rules.is_some())
             };
             // TT-2519 (spec §B.10): the rule serving the flow goes to the local audit log too.
             let (port_rule, warning) = match (&recorded, rule.clone().flatten()) {
@@ -924,13 +1081,21 @@ pub(crate) async fn handle_flow_admission_in_slot(
                     ),
                 ),
                 (
-                    Recorded::AlreadyReleased | Recorded::SessionEnded | Recorded::PastDeadline,
+                    Recorded::AlreadyReleased
+                    | Recorded::SessionEnded
+                    | Recorded::PastDeadline
+                    | Recorded::AddressRuleRemoved
+                    | Recorded::GatewayRemoved,
                     _,
                 ) => (None, None),
             };
             if !matches!(
                 recorded,
-                Recorded::AlreadyReleased | Recorded::SessionEnded | Recorded::PastDeadline
+                Recorded::AlreadyReleased
+                    | Recorded::SessionEnded
+                    | Recorded::PastDeadline
+                    | Recorded::AddressRuleRemoved
+                    | Recorded::GatewayRemoved
             ) {
                 // In the background (TT-2514 review): the admission's reply must not wait for a
                 // second disk write - the access decision above is already recorded.
@@ -972,7 +1137,13 @@ pub(crate) async fn handle_flow_admission_in_slot(
                         assigned_vpn_ip.clone(),
                     );
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    let rule = served.as_ref().map(crate::connection_events::RuleKey::of);
+                    // TT-4265: an Internal addresses gateway's flow is keyed by the address dialled.
+                    let rule = match (address_gateway, dialled) {
+                        (true, Some(dialled)) => {
+                            Some(crate::connection_events::RuleKey::of_address(dialled))
+                        }
+                        _ => served.as_ref().map(crate::connection_events::RuleKey::of),
+                    };
                     match (dialled, rule) {
                         (Some(_), None) if !port_open => {
                             events.port_not_open(
@@ -1020,6 +1191,24 @@ pub(crate) async fn handle_flow_admission_in_slot(
                 });
             }
             match recorded {
+                Recorded::AddressRuleRemoved => {
+                    tracing::info!(flow_id = %request.flow_id, gateway_id = %request.gateway_id, "a heartbeat removed the address rule that allowed the flow while it was being admitted - not admitting it");
+                    refuse_by_address_rules(
+                        audit_log,
+                        events,
+                        &request.gateway_id,
+                        &admitted_device_key,
+                        admitted_session.as_deref(),
+                        dialled,
+                        assigned_vpn_ip,
+                    )
+                    .await;
+                    return FlowAdmissionResponse {
+                        flow_id: request.flow_id,
+                        decision: "refuse".to_string(),
+                        reason: Some(RefusalReason::NotEntitled.as_wire_str().to_string()),
+                    };
+                }
                 Recorded::SessionEnded => {
                     tracing::info!(flow_id = %request.flow_id, "the flow's session ended while it was being admitted - not admitting it");
                     record_denial(
@@ -1044,6 +1233,14 @@ pub(crate) async fn handle_flow_admission_in_slot(
                         flow_id: request.flow_id,
                         decision: "refuse".to_string(),
                         reason: Some("expired_entitlement".to_string()),
+                    };
+                }
+                Recorded::GatewayRemoved => {
+                    tracing::info!(flow_id = %request.flow_id, gateway_id = %request.gateway_id, "a heartbeat removed the gateway while the flow was being admitted - not admitting it");
+                    return FlowAdmissionResponse {
+                        flow_id: request.flow_id,
+                        decision: "refuse".to_string(),
+                        reason: Some(RefusalReason::UnknownGateway.as_wire_str().to_string()),
                     };
                 }
                 Recorded::PastDeadline => {
@@ -1150,6 +1347,7 @@ pub(crate) async fn handle_dns_admission_in_slot(
                 request.assigned_vpn_ip.as_ref(),
                 Carrier::Dns(&request.correlation_id),
             ),
+            dialled: None,
         },
     )
     .await;
@@ -1230,6 +1428,7 @@ mod tests {
                     }],
                     port_rules: None,
                     gateway_address: None,
+                    address_rules: None,
                     entitlement_list: vec![Entitlement {
                         user_id: user_id.to_string(),
                         device_public_key: Some(device_public_key.to_string()),
@@ -1677,6 +1876,7 @@ mod tests {
                         }],
                         port_rules: None,
                         gateway_address: None,
+                        address_rules: None,
                         entitlement_list: vec![Entitlement {
                             user_id: "u-1".to_string(),
                             device_public_key: Some(device.public_key_hex.clone()),
@@ -1693,6 +1893,7 @@ mod tests {
                         }],
                         port_rules: None,
                         gateway_address: None,
+                        address_rules: None,
                         entitlement_list: vec![Entitlement {
                             user_id: "u-1".to_string(),
                             device_public_key: Some(device.public_key_hex.clone()),
@@ -2187,6 +2388,7 @@ mod tests {
                     endpoints: vec![],
                     port_rules: None,
                     gateway_address: None,
+                    address_rules: None,
                     entitlement_list: vec![Entitlement {
                         user_id: "u-1".to_string(),
                         device_public_key: Some(device_public_key.to_string()),
@@ -2682,6 +2884,7 @@ mod tests {
                 endpoints: vec![],
                 port_rules: None,
                 gateway_address: None,
+                address_rules: None,
                 entitlement_list: vec![Entitlement {
                     user_id: "u-1".to_string(),
                     device_public_key: Some(device_public_key.to_string()),
@@ -3767,5 +3970,483 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// TT-4265: an Internal addresses gateway as the Portal sends it - no hostname, no endpoints, no
+    /// port rules, and its address rules.
+    fn store_with_address_rules(device_public_key: &str, rules: serde_json::Value) -> PolicyStore {
+        let bundle: PolicyBundle = serde_json::from_value(serde_json::json!({
+            "gateway_id": "gw-1", "location": "Ashburn", "hostname": "", "access_mode": "SELECTED",
+            "endpoints": [], "port_rules": [],
+            "address_rules": rules,
+            "address_prefixes": ["10.6.20.0/24", "10.20.6.1/32"],
+            "entitlement_list": [{"user_id": "u-1", "device_public_key": device_public_key}]
+        }))
+        .unwrap();
+        let store = PolicyStore::new();
+        store
+            .apply(ConnectorHeartbeatResponse {
+                policy_bundles: vec![bundle],
+                zero_trust_enabled: None,
+                ..apply_response(device_public_key)
+            })
+            .unwrap();
+        store
+    }
+
+    struct AddressGateway {
+        admitting: Admitting,
+    }
+
+    impl AddressGateway {
+        async fn new(rules: serde_json::Value) -> Self {
+            let mut admitting = Admitting::new(vec![]).await;
+            admitting.store = store_with_address_rules(&admitting.device.public_key_hex, rules);
+            Self { admitting }
+        }
+
+        async fn admit(
+            &self,
+            port: u16,
+            dialled: Option<(&str, &str, u16)>,
+        ) -> FlowAdmissionResponse {
+            let mut request = FlowAdmissionRequest {
+                flow_id: format!("flow-{port}"),
+                port,
+                assigned_vpn_ip: vpn_ip("10.20.14.37"),
+                ..admission_request(
+                    "gw-1",
+                    &self.admitting.device.signing_key,
+                    &self.admitting.device.public_key_hex,
+                    "session-nonce-1",
+                )
+            };
+            if let Some((transport, address, destination_port)) = dialled {
+                request = with_dialled(request, transport, address, destination_port);
+            }
+            handle_flow_admission_in_slot(
+                &self.admitting.store,
+                &self.admitting.audit_log,
+                &self.admitting.table,
+                request,
+                &mut None,
+                Some(&self.admitting.events),
+                Some(&self.admitting.dns_cache),
+            )
+            .await
+        }
+
+        fn forward(
+            &self,
+            port: u16,
+            transport: Transport,
+            address: &str,
+            destination_port: u16,
+        ) -> Option<crate::flow_table::DialledForward> {
+            self.admitting.table.lock().unwrap().dialled_forward_target(
+                "n-1",
+                port,
+                Dialled {
+                    transport,
+                    gateway_address: address.parse().unwrap(),
+                    destination_port,
+                },
+                &self.admitting.dns_cache,
+            )
+        }
+
+        async fn audit_reasons(&self) -> Vec<String> {
+            let text = tokio::fs::read_to_string(self.admitting._dir.path().join("audit.log"))
+                .await
+                .unwrap_or_default();
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|entry| entry["reason"].as_str().map(str::to_string))
+                .collect()
+        }
+    }
+
+    fn network_administration() -> serde_json::Value {
+        serde_json::json!([
+            {"addresses": ["10.6.20.1-10.6.20.254"], "transport": "TCP", "ports": ["22"]},
+            {"addresses": ["10.20.5.10-10.20.5.20"], "transport": "TCP", "ports": ["80", "443", "8000-8080"]},
+            {"addresses": ["10.20.5.40"], "transport": "UDP", "ports": ["161"]},
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443"]}
+        ])
+    }
+
+    /// TT-4265 / TT-4261 AC: the rows of the decision per connection - allowed only when the device
+    /// is entitled AND a rule allows the dialled address, transport and port; refused at admission
+    /// otherwise, with `not_entitled` on the wire.
+    #[tokio::test]
+    async fn an_internal_addresses_gateway_admits_only_what_a_rule_allows() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        let cases = [
+            ("allowed by a rule", ("tcp", "10.6.20.30", 22), true),
+            ("other port refused", ("tcp", "10.6.20.30", 3389), false),
+            (
+                "address in no rule refused",
+                ("tcp", "10.6.21.5", 22),
+                false,
+            ),
+            ("range and list", ("tcp", "10.20.5.15", 8050), true),
+            ("UDP", ("udp", "10.20.5.40", 161), true),
+            ("TCP to a UDP rule", ("tcp", "10.20.5.40", 161), false),
+            ("network left out", ("tcp", "10.6.20.0", 22), false),
+            ("broadcast left out", ("tcp", "10.6.20.255", 22), false),
+            ("first host", ("tcp", "10.6.20.1", 22), true),
+            ("address on its own", ("tcp", "10.20.6.1", 443), true),
+        ];
+        for (index, (name, dialled, allowed)) in cases.into_iter().enumerate() {
+            let response = gateway.admit(41000 + index as u16, Some(dialled)).await;
+            if allowed {
+                assert_eq!(response.decision, "admit", "{name}");
+                assert_eq!(response.reason, None, "{name}");
+            } else {
+                assert_eq!(response.decision, "refuse", "{name}");
+                assert_eq!(response.reason.as_deref(), Some("not_entitled"), "{name}");
+            }
+        }
+        assert_eq!(
+            gateway.admitting.table.lock().unwrap().flow_count(),
+            5,
+            "only the allowed flows are in the table"
+        );
+        let reasons = gateway.audit_reasons().await;
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| *r == REASON_NO_MATCHING_ADDRESS_RULE)
+                .count(),
+            5,
+            "{reasons:?}"
+        );
+    }
+
+    /// TT-4261 AC "No access refused": the rules never admit a device that is not entitled.
+    #[tokio::test]
+    async fn an_address_rule_never_admits_a_device_that_is_not_entitled() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        let stranger = crypto::generate_keypair();
+        let request = with_dialled(
+            FlowAdmissionRequest {
+                port: 41100,
+                ..admission_request("gw-1", &stranger.signing_key, &stranger.public_key_hex, "n")
+            },
+            "tcp",
+            "10.6.20.30",
+            22,
+        );
+
+        let response = handle_flow_admission(
+            &gateway.admitting.store,
+            &gateway.admitting.audit_log,
+            &gateway.admitting.table,
+            request,
+        )
+        .await;
+
+        assert_eq!(response.decision, "refuse");
+        assert_eq!(response.reason.as_deref(), Some("not_entitled"));
+        assert_eq!(gateway.admitting.table.lock().unwrap().flow_count(), 0);
+    }
+
+    /// TT-4265: a node that sends no dialled identity leaves nothing to decide on - refused.
+    #[tokio::test]
+    async fn an_admission_without_the_dialled_address_is_refused_by_an_internal_addresses_gateway()
+    {
+        let gateway = AddressGateway::new(network_administration()).await;
+
+        let response = gateway.admit(41200, None).await;
+
+        assert_eq!(response.decision, "refuse");
+        assert_eq!(response.reason.as_deref(), Some("not_entitled"));
+        assert_eq!(gateway.admitting.table.lock().unwrap().flow_count(), 0);
+    }
+
+    /// TT-4265: an admitted flow is forwarded to the address and port it dialled, with its own source
+    /// port; a packet of the same flow to another address or port has no admitted flow.
+    #[tokio::test]
+    async fn an_allowed_flow_is_forwarded_to_the_address_it_dialled() {
+        use crate::flow_table::DialledForward;
+        let gateway = AddressGateway::new(network_administration()).await;
+        assert_eq!(
+            gateway
+                .admit(41300, Some(("tcp", "10.6.20.30", 22)))
+                .await
+                .decision,
+            "admit"
+        );
+
+        match gateway.forward(41300, Transport::Tcp, "10.6.20.30", 22) {
+            Some(DialledForward::Forward { address, .. }) => {
+                assert_eq!(address, std::net::Ipv4Addr::new(10, 6, 20, 30));
+            }
+            other => panic!("not forwarded: {other:?}"),
+        }
+        assert_eq!(
+            gateway.forward(41300, Transport::Tcp, "10.6.20.31", 22),
+            None
+        );
+        assert_eq!(
+            gateway.forward(41300, Transport::Tcp, "10.6.20.30", 23),
+            None
+        );
+    }
+
+    /// TT-4265 (spec §B.22): an allowed flow establishes its connection with the internal address and
+    /// port it dialled and no hostname; a refused one is a `port_not_open` denial with the same.
+    #[tokio::test]
+    async fn address_gateway_connections_are_reported_with_the_internal_address() {
+        use crate::connection_events::{Kind, REASON_PORT_NOT_OPEN};
+        let gateway = AddressGateway::new(network_administration()).await;
+        gateway.admit(41400, Some(("tcp", "10.6.20.30", 22))).await;
+        gateway
+            .admit(41401, Some(("tcp", "10.6.20.30", 3389)))
+            .await;
+
+        let queued = gateway.admitting.queued();
+        let kinds: Vec<Kind> = queued.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![Kind::Established, Kind::Denied], "{queued:?}");
+        let established = serde_json::to_value(&queued[0]).unwrap();
+        assert!(
+            established.get("gateway_hostname").is_none(),
+            "{established}"
+        );
+        assert_eq!(established["transport"], "TCP");
+        assert_eq!(established["destination_port"], 22);
+        assert_eq!(established["internal_host"], "10.6.20.30");
+        assert_eq!(established["internal_port"], 22);
+        assert_eq!(established["assigned_vpn_ip"], "10.20.14.37");
+        let denied = serde_json::to_value(&queued[1]).unwrap();
+        assert_eq!(denied["reason"], REASON_PORT_NOT_OPEN);
+        assert!(denied.get("gateway_hostname").is_none(), "{denied}");
+        assert_eq!(denied["internal_host"], "10.6.20.30");
+        assert_eq!(denied["destination_port"], 3389);
+    }
+
+    /// TT-4265 (revocation, TT-4261 AC): a heartbeat whose rules no longer allow an open flow ends
+    /// it, and an admission decided before that heartbeat but recorded after it is refused.
+    #[tokio::test]
+    async fn a_removed_address_rule_ends_the_flows_it_alone_allowed_and_refuses_late_admissions() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        assert_eq!(
+            gateway
+                .admit(41500, Some(("tcp", "10.6.20.30", 22)))
+                .await
+                .decision,
+            "admit"
+        );
+        assert_eq!(
+            gateway
+                .admit(41501, Some(("tcp", "10.20.6.1", 443)))
+                .await
+                .decision,
+            "admit"
+        );
+
+        // The 10.6.20.0/24 rule is deleted.
+        let remaining = serde_json::json!([
+            {"addresses": ["10.20.6.1"], "transport": "TCP", "ports": ["443"]}
+        ]);
+        let rules = std::sync::Arc::new(crate::address_rules::AddressRules::from_wire(
+            remaining.as_array().unwrap().clone(),
+        ));
+        let ended = gateway
+            .admitting
+            .table
+            .lock()
+            .unwrap()
+            .update_address_rules("gw-1", rules);
+
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].flow_id, "flow-41500");
+        assert_eq!(gateway.admitting.table.lock().unwrap().flow_count(), 1);
+        // The policy store still holds the old bundle: the table's rules decide under the lock.
+        let late = gateway.admit(41502, Some(("tcp", "10.6.20.30", 22))).await;
+        assert_eq!(late.decision, "refuse");
+        assert_eq!(late.reason.as_deref(), Some("not_entitled"));
+    }
+
+    /// TT-4265 (TT-4261 AC "Fail closed", "Old Connector"): an Internal addresses gateway with no rule
+    /// allows nothing; and a Connector that predates address rules reads the bundle without them -
+    /// its empty port rules then forward nothing.
+    #[tokio::test]
+    async fn an_internal_addresses_gateway_fails_closed_for_this_and_an_older_connector() {
+        use crate::flow_table::{DialledForward, ForwardOutcome};
+        let draft = AddressGateway::new(serde_json::json!([])).await;
+        assert_eq!(
+            draft
+                .admit(41600, Some(("tcp", "10.6.20.30", 22)))
+                .await
+                .decision,
+            "refuse"
+        );
+
+        // An older Connector: the same bundle, read without `address_rules`.
+        let older = AddressGateway::new(network_administration()).await;
+        let mut bundle = older.admitting.store.current().unwrap().policy_bundles[0].clone();
+        assert_eq!(
+            bundle.hostname, "",
+            "a string, never null: an older Connector parses it"
+        );
+        bundle.address_rules = None;
+        let older_store = PolicyStore::new();
+        older_store
+            .apply(ConnectorHeartbeatResponse {
+                policy_bundles: vec![bundle],
+                zero_trust_enabled: None,
+                ..apply_response(&older.admitting.device.public_key_hex)
+            })
+            .unwrap();
+        let request = with_dialled(
+            FlowAdmissionRequest {
+                port: 41601,
+                ..admission_request(
+                    "gw-1",
+                    &older.admitting.device.signing_key,
+                    &older.admitting.device.public_key_hex,
+                    "n",
+                )
+            },
+            "tcp",
+            "10.6.20.30",
+            22,
+        );
+        handle_flow_admission(
+            &older_store,
+            &older.admitting.audit_log,
+            &older.admitting.table,
+            request,
+        )
+        .await;
+
+        assert_eq!(
+            older.forward(41601, Transport::Tcp, "10.6.20.30", 22),
+            Some(DialledForward::Refused(ForwardOutcome::PortNotConfigured)),
+            "nothing is forwarded"
+        );
+    }
+
+    /// Review finding: each internal address reached is its own connection - SSH to two addresses in
+    /// one session gives two established reports - and refusals to two addresses are two windows.
+    #[tokio::test]
+    async fn each_internal_address_is_its_own_connection_and_denial_window() {
+        use crate::connection_events::{Kind, REASON_PORT_NOT_OPEN};
+        let gateway = AddressGateway::new(network_administration()).await;
+        for (port, address) in [
+            (42000, "10.6.20.30"),
+            (42001, "10.6.20.31"),
+            (42002, "10.6.20.30"),
+        ] {
+            assert_eq!(
+                gateway
+                    .admit(port, Some(("tcp", address, 22)))
+                    .await
+                    .decision,
+                "admit"
+            );
+        }
+        for (port, address) in [(42003, "10.6.20.30"), (42004, "10.6.20.99")] {
+            assert_eq!(
+                gateway
+                    .admit(port, Some(("tcp", address, 3389)))
+                    .await
+                    .decision,
+                "refuse"
+            );
+        }
+
+        let queued = gateway.admitting.queued();
+        let established: Vec<String> = queued
+            .iter()
+            .filter(|e| e.kind == Kind::Established)
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["internal_host"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(established, vec!["10.6.20.30", "10.6.20.31"], "{queued:?}");
+        let denied: Vec<String> = queued
+            .iter()
+            .filter(|e| e.kind == Kind::Denied)
+            .map(|e| {
+                let json = serde_json::to_value(e).unwrap();
+                assert_eq!(json["reason"], REASON_PORT_NOT_OPEN);
+                json["internal_host"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(denied, vec!["10.6.20.30", "10.6.20.99"], "{queued:?}");
+    }
+
+    /// Review finding: a gateway a heartbeat turned from Internal addresses into one-service is
+    /// decided by its new port rules under the flow-table lock, never by the address rules the
+    /// decision read before that heartbeat.
+    #[tokio::test]
+    async fn a_gateway_turned_one_service_is_decided_by_its_port_rules() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        // The heartbeat applied the gateway as one-service, with no rule on port 22.
+        gateway
+            .admitting
+            .table
+            .lock()
+            .unwrap()
+            .update_rules("gw-1", &[tcp(443, "erp.internal", 8443)]);
+
+        let response = gateway.admit(42100, Some(("tcp", "10.6.20.30", 22))).await;
+
+        // Admitted by entitlement, but by the port rules: nothing serves port 22, so nothing is forwarded.
+        assert_eq!(response.decision, "admit");
+        assert_eq!(
+            gateway.forward(42100, Transport::Tcp, "10.6.20.30", 22),
+            Some(crate::flow_table::DialledForward::Refused(
+                crate::flow_table::ForwardOutcome::PortNotConfigured
+            ))
+        );
+    }
+
+    /// Review finding, the other direction: a one-service decision that a heartbeat made an Internal
+    /// addresses gateway is checked against the table's address rules.
+    #[tokio::test]
+    async fn a_gateway_turned_internal_addresses_is_decided_by_its_address_rules() {
+        let admitting = Admitting::new(vec![tcp(22, "10.6.20.30", 22)]).await;
+        let rules =
+            serde_json::json!([{"addresses": ["10.6.20.40"], "transport": "TCP", "ports": ["22"]}]);
+        admitting.table.lock().unwrap().update_address_rules(
+            "gw-1",
+            std::sync::Arc::new(crate::address_rules::AddressRules::from_wire(
+                rules.as_array().unwrap().clone(),
+            )),
+        );
+
+        let response = admitting.admit(42200, Some(("tcp", 22)), None).await;
+
+        // Dialled 10.99.0.3 (the harness's address), which no address rule allows.
+        assert_eq!(response.decision, "refuse");
+        assert_eq!(response.reason.as_deref(), Some("not_entitled"));
+    }
+
+    /// Review finding: an Internal addresses gateway has no name, so a DNS admission for it is refused.
+    #[tokio::test]
+    async fn a_dns_admission_for_an_internal_addresses_gateway_is_refused() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        let request = dns_admission_request(
+            "gw-1",
+            "",
+            &gateway.admitting.device.signing_key,
+            &gateway.admitting.device.public_key_hex,
+            "session-nonce-1",
+        );
+
+        let response = handle_dns_admission(
+            &gateway.admitting.store,
+            &gateway.admitting.audit_log,
+            request,
+        )
+        .await;
+
+        assert_eq!(response.map(|r| r.decision), Some("refuse".to_string()));
     }
 }

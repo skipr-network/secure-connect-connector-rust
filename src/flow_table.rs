@@ -450,6 +450,9 @@ pub struct FlowTable {
     /// changed them takes these instead (`current_rules`), under the same lock, so it never admits
     /// a flow by a rule that heartbeat removed.
     gateway_rules: HashMap<String, Vec<PortRule>>,
+    /// TT-4265: each Internal addresses gateway's address rules as the latest heartbeat applied them
+    /// (`update_address_rules`) - taken by an admission under the same lock, as `gateway_rules` is.
+    gateway_address_rules: HashMap<String, std::sync::Arc<crate::address_rules::AddressRules>>,
     /// TT-3449 review: flows `update_rules` (or, TT-3699, `end_flows_to_old_address`) ended, with when
     /// a packet of theirs was last seen - see `RULE_ENDED_FLOW_MEMORY`.
     rule_ended_flows: HashMap<FlowKey, Instant>,
@@ -620,6 +623,36 @@ impl FlowTable {
                 assigned_vpn_ip,
             },
         );
+    }
+
+    /// TT-4265: records a flow to an Internal addresses gateway - forwarded by its one dialled rule
+    /// (`dialled_rule`), and belonging to the connection of the internal address it dialled
+    /// (`RuleKey::of_address`), not to one shared by every address on that port.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_address_flow(
+        &mut self,
+        node_id: String,
+        port: u16,
+        dialled: Dialled,
+        gateway_id: String,
+        flow_id: String,
+        device_public_key: String,
+        session: FlowSession,
+    ) {
+        let key = FlowKey::new(&node_id, port, Some(dialled));
+        self.admit_session_flow(
+            node_id,
+            port,
+            Some(dialled),
+            gateway_id,
+            flow_id,
+            device_public_key,
+            vec![dialled_rule(dialled)],
+            session,
+        );
+        if let Some(flow) = self.flows.get_mut(&key) {
+            flow.connection = ServedBy::Rule(RuleKey::of_address(dialled));
+        }
     }
 
     /// Ends every flow whose session is no longer live (TT-3770, spec §B.9 point 1): `is_live` gets
@@ -862,6 +895,7 @@ impl FlowTable {
     }
 
     fn apply_rules(&mut self, gateway_id: &str, rules: &[PortRule]) -> Vec<RuleEndedFlow> {
+        self.gateway_address_rules.remove(gateway_id);
         self.gateway_rules
             .insert(gateway_id.to_string(), rules.to_vec());
         let ended_keys: Vec<FlowKey> = self
@@ -880,6 +914,57 @@ impl FlowTable {
             }
         }
         self.end_flows(ended_keys)
+    }
+
+    /// TT-4265: applies an Internal addresses gateway's address rules from this heartbeat - ends its
+    /// open flows they no longer allow and returns them, their source ports freed, the same way a
+    /// removed port rule ends the flows it served (`update_rules`): a configuration change, not a
+    /// withdrawal of the user's access, so the caller writes the local audit entry and queues no
+    /// gateway-end report (spec §B.18). Each flow keeps its own rule (`dialled_rule`): what it dialled
+    /// does not change while it lives. A flow without a dialled identity is never admitted to such a
+    /// gateway; should one be there, it ends.
+    pub fn update_address_rules(
+        &mut self,
+        gateway_id: &str,
+        rules: std::sync::Arc<crate::address_rules::AddressRules>,
+    ) -> Vec<RuleEndedFlow> {
+        self.gateway_rules.remove(gateway_id);
+        // Review finding: an unchanged heartbeat (every 60 s) must not re-check every open flow
+        // against up to 1,000 rules under the lock packet forwarding takes too.
+        if self
+            .gateway_address_rules
+            .get(gateway_id)
+            .is_some_and(|current| **current == *rules)
+        {
+            return Vec::new();
+        }
+        let ended_keys: Vec<FlowKey> = self
+            .flows
+            .iter()
+            .filter(|(key, flow)| {
+                flow.gateway_id == gateway_id
+                    && !key.dialled.is_some_and(|dialled| {
+                        rules.allows(
+                            dialled.transport,
+                            dialled.gateway_address,
+                            dialled.destination_port,
+                        )
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.gateway_address_rules
+            .insert(gateway_id.to_string(), rules);
+        self.end_flows(ended_keys)
+    }
+
+    /// The gateway's address rules as the latest heartbeat applied them, if it is an Internal
+    /// addresses gateway one has applied - see `gateway_address_rules`.
+    pub fn current_address_rules(
+        &self,
+        gateway_id: &str,
+    ) -> Option<std::sync::Arc<crate::address_rules::AddressRules>> {
+        self.gateway_address_rules.get(gateway_id).cloned()
     }
 
     /// TT-3699 (spec §B.20.3): the gateway's address changed from `old` to `new` on this heartbeat -
@@ -992,6 +1077,8 @@ impl FlowTable {
     /// Forgets the rules of gateways the latest heartbeat no longer lists.
     pub fn retain_gateway_rules(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.gateway_rules.retain(|gateway_id, _| keep(gateway_id));
+        self.gateway_address_rules
+            .retain(|gateway_id, _| keep(gateway_id));
     }
 
     fn deindex(&mut self, node_id: &str, port: u16) {
@@ -1558,6 +1645,21 @@ impl FlowTable {
         self.flows
             .get(&FlowKey::new(node_id, port, None))?
             .virtual_address
+    }
+}
+
+/// TT-4265: the one rule a flow to an Internal addresses gateway is forwarded by - to the address
+/// and port it dialled, on its own transport, unchanged. A literal address, so `resolve_rule` never
+/// waits for DNS; with equal ports, so no port is translated.
+pub fn dialled_rule(dialled: Dialled) -> PortRule {
+    PortRule {
+        transport: match dialled.transport {
+            Transport::Tcp => RuleTransport::Tcp,
+            Transport::Udp => RuleTransport::Udp,
+        },
+        external_port: dialled.destination_port,
+        internal_host: dialled.gateway_address.to_string(),
+        internal_port: dialled.destination_port,
     }
 }
 
@@ -4488,6 +4590,7 @@ mod tests {
             ServedBy::Rule(RuleKey {
                 transport: transport.to_string(),
                 external_port,
+                internal_address: None,
             })
         };
         let d1 = Some("d1".to_string());
@@ -4517,6 +4620,7 @@ mod tests {
             ServedBy::Rule(RuleKey {
                 transport: transport.to_string(),
                 external_port: 443,
+                internal_address: None,
             })
         };
         for (admitted_under, changed_to) in [
@@ -4580,6 +4684,7 @@ mod tests {
             ServedBy::Rule(RuleKey {
                 transport: "TCP".to_string(),
                 external_port: 8081,
+                internal_address: None,
             })
         );
     }

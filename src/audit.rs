@@ -39,6 +39,13 @@ pub enum AuditEvent {
         /// holds none, so such an entry reads as before.
         #[serde(skip_serializing_if = "Option::is_none")]
         gateway_address: Option<std::net::Ipv4Addr>,
+        /// TT-4265: an Internal addresses gateway's address rules, each as transport, addresses and
+        /// ports as this Connector enforces them; left out for a one-service gateway.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::address_rules::serialize_shared"
+        )]
+        address_rules: Option<std::sync::Arc<crate::address_rules::AddressRules>>,
     },
     /// TT-2520 (spec §B.10): one gateway's entitlement list as received on an accepted heartbeat -
     /// written on every heartbeat, not only on change. Recorded as its entry count and a SHA-256

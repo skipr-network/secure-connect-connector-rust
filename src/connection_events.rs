@@ -153,10 +153,17 @@ impl Observation {
 /// bundle names it (`TCP`, `UDP` or `TCP_UDP`) and its external port. A TCP+UDP rule is one
 /// service, so its TCP and UDP flows share one connection; a TCP rule and a UDP rule on the same
 /// port are two.
+///
+/// TT-4265: for an Internal addresses gateway the key also holds the internal address dialled - its
+/// flows have no shared rule, and each internal address reached is its own connection, so SSH to
+/// 10.6.20.30 and then 10.6.20.31 in one session is two connections. Absent for a port rule, so a
+/// connection saved before is read as before.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RuleKey {
     pub transport: String,
     pub external_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_address: Option<String>,
 }
 
 impl RuleKey {
@@ -164,6 +171,16 @@ impl RuleKey {
         Self {
             transport: rule.transport.as_wire().to_string(),
             external_port: rule.external_port,
+            internal_address: None,
+        }
+    }
+
+    /// TT-4265: a flow to an Internal addresses gateway, by what it dialled.
+    pub fn of_address(dialled: crate::flow_table::Dialled) -> Self {
+        Self {
+            transport: dialled.transport.as_report_str().to_string(),
+            external_port: dialled.destination_port,
+            internal_address: Some(dialled.gateway_address.to_string()),
         }
     }
 }
@@ -276,7 +293,8 @@ impl Addresses {
         let host_is_a_name =
             |rule: &PortRule| rule.internal_host.parse::<std::net::IpAddr>().is_err();
         Self {
-            gateway_hostname: Some(gateway_hostname.to_string()),
+            // TT-4265: an Internal addresses gateway has no hostname (sent as ""): left out.
+            gateway_hostname: Some(gateway_hostname.to_string()).filter(|name| !name.is_empty()),
             transport: dialled.map(|dialled| dialled.transport.as_report_str().to_string()),
             destination_port: dialled.map(|dialled| dialled.destination_port),
             internal_host: rule.map(|rule| rule.internal_host.clone()),
@@ -694,6 +712,9 @@ impl State {
         // not split the window. A `not_entitled` refusal's addresses are no part of its key: what
         // was dialled does not split it (TT-4234). A window already due closes first, so this
         // refusal opens a new one and is queued at once.
+        // TT-4265: an Internal addresses gateway's refusal carries the dialled internal address,
+        // which splits its window too; a port rule's `port_not_open` carries none, so its windows
+        // are as before.
         let by_port = reason == REASON_PORT_NOT_OPEN;
         let in_window = |h: &HeldDenial| {
             h.gateway_id == gateway_id
@@ -701,7 +722,8 @@ impl State {
                 && h.reason == reason
                 && (!by_port
                     || (h.addresses.transport == addresses.transport
-                        && h.addresses.destination_port == addresses.destination_port))
+                        && h.addresses.destination_port == addresses.destination_port
+                        && h.addresses.internal_host == addresses.internal_host))
         };
         if let Some(index) = self.held.iter().position(in_window)
             && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
@@ -1838,6 +1860,7 @@ mod tests {
         RuleKey {
             transport: transport.to_string(),
             external_port,
+            internal_address: None,
         }
     }
 
