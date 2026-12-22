@@ -289,6 +289,9 @@ pub enum ServedBy {
     Rule(RuleKey),
     /// No single rule serves it (a `port_not_open` flow): it belongs to no connection.
     NoRule,
+    /// TT-4265 review: a flow to an Internal addresses gateway past the session's
+    /// `MAX_ADDRESS_CONNECTIONS`: its connection is the session's to the whole gateway.
+    Gateway,
 }
 
 /// A flow `FlowTable::evict_gateway_device_flows` removed, with the connection it belonged to.
@@ -451,7 +454,9 @@ pub struct FlowTable {
     /// a flow by a rule that heartbeat removed.
     gateway_rules: HashMap<String, Vec<PortRule>>,
     /// TT-4265: each Internal addresses gateway's address rules as the latest heartbeat applied them
-    /// (`update_address_rules`) - taken by an admission under the same lock, as `gateway_rules` is.
+    /// (`update_address_rules`), which re-checks the flows held against new ones and skips a
+    /// heartbeat that leaves them unchanged. An admission is checked against the policy in force
+    /// instead (`PolicyStore::gateway_address_rules`, review finding).
     gateway_address_rules: HashMap<String, std::sync::Arc<crate::address_rules::AddressRules>>,
     /// TT-3449 review: flows `update_rules` (or, TT-3699, `end_flows_to_old_address`) ended, with when
     /// a packet of theirs was last seen - see `RULE_ENDED_FLOW_MEMORY`.
@@ -626,8 +631,9 @@ impl FlowTable {
     }
 
     /// TT-4265: records a flow to an Internal addresses gateway - forwarded by its one dialled rule
-    /// (`dialled_rule`), and belonging to the connection of the internal address it dialled
-    /// (`RuleKey::of_address`), not to one shared by every address on that port.
+    /// (`dialled_rule`), and belonging to `connection`: the connection of the internal address it
+    /// dialled (`RuleKey::of_address`), not one shared by every address on that port, or with `None`
+    /// the session's connection to the whole gateway (`ConnectionEvents::address_connection`).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_address_flow(
         &mut self,
@@ -638,6 +644,7 @@ impl FlowTable {
         flow_id: String,
         device_public_key: String,
         session: FlowSession,
+        connection: Option<RuleKey>,
     ) {
         let key = FlowKey::new(&node_id, port, Some(dialled));
         self.admit_session_flow(
@@ -651,7 +658,7 @@ impl FlowTable {
             session,
         );
         if let Some(flow) = self.flows.get_mut(&key) {
-            flow.connection = ServedBy::Rule(RuleKey::of_address(dialled));
+            flow.connection = connection.map_or(ServedBy::Gateway, ServedBy::Rule);
         }
     }
 
@@ -956,15 +963,6 @@ impl FlowTable {
         self.gateway_address_rules
             .insert(gateway_id.to_string(), rules);
         self.end_flows(ended_keys)
-    }
-
-    /// The gateway's address rules as the latest heartbeat applied them, if it is an Internal
-    /// addresses gateway one has applied - see `gateway_address_rules`.
-    pub fn current_address_rules(
-        &self,
-        gateway_id: &str,
-    ) -> Option<std::sync::Arc<crate::address_rules::AddressRules>> {
-        self.gateway_address_rules.get(gateway_id).cloned()
     }
 
     /// TT-3699 (spec §B.20.3): the gateway's address changed from `old` to `new` on this heartbeat -

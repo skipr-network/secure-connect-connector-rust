@@ -1107,7 +1107,7 @@ fn reconcile_dropped_entitlements_by_connection(
                 table.evict_gateway_device_flows(&old_bundle.gateway_id, device_public_key);
             for flow in &evicted_flows {
                 let rule = match &flow.served_by {
-                    flow_table::ServedBy::NoDialledIdentity => None,
+                    flow_table::ServedBy::NoDialledIdentity | flow_table::ServedBy::Gateway => None,
                     flow_table::ServedBy::Rule(rule) => Some(rule.clone()),
                     flow_table::ServedBy::NoRule => continue,
                 };
