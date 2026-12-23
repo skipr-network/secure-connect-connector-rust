@@ -549,7 +549,10 @@ async fn authenticate_and_decide(
             gateway_hostname.clone(),
             address_rules.clone(),
         ),
-        AccessDecision::NotEntitled { rules } => {
+        AccessDecision::NotEntitled {
+            rules,
+            address_gateway,
+        } => {
             let reason = RefusalReason::NotEntitled;
             record_access_decision(
                 audit_log,
@@ -560,17 +563,25 @@ async fn authenticate_and_decide(
             )
             .await;
             // TT-4234 (spec §B.22 point 5): what the user addressed, and where the gateway leads by
-            // the rules of the bundle that refused the device.
+            // the rules of the bundle that refused the device. TT-4248: a flow to an Internal
+            // addresses gateway is reported as a refusal by its address rules is - the transport and
+            // the internal address and port dialled - so each one the device tries is seen.
             if let Some(events) = events {
-                events.not_entitled(
-                    gateway_id,
-                    &user_public_key,
-                    session_digest.as_deref(),
-                    crate::connection_events::Addresses::of_not_entitled(
+                let addresses = match addressed.dialled {
+                    Some(dialled) if *address_gateway => {
+                        address_refusal(dialled, addressed.assigned_vpn_ip)
+                    }
+                    _ => crate::connection_events::Addresses::of_not_entitled(
                         addressed.address,
                         rules,
                         addressed.assigned_vpn_ip,
                     ),
+                };
+                events.not_entitled(
+                    gateway_id,
+                    &user_public_key,
+                    session_digest.as_deref(),
+                    addresses,
                     chrono::Utc::now().timestamp_millis(),
                 );
             }
@@ -723,23 +734,33 @@ async fn refuse_by_address_rules(
         tracing::error!(%error, "failed to write address-rule refusal audit entry");
     }
     if let (Some(events), Some(dialled)) = (events, dialled) {
-        let mut addresses = crate::connection_events::Addresses::of_flow(
-            "",
-            Some(dialled),
-            None,
-            None,
-            assigned_vpn_ip,
-        );
-        addresses.internal_host = Some(dialled.gateway_address.to_string());
-        addresses.internal_port = Some(dialled.destination_port);
         events.port_not_open(
             gateway_id,
             device_public_key,
             session_digest,
-            addresses,
+            address_refusal(dialled, assigned_vpn_ip),
             chrono::Utc::now().timestamp_millis(),
         );
     }
+}
+
+/// The addresses a refused flow to an Internal addresses gateway is reported with: the transport,
+/// the internal address and port dialled, and the device's assigned address - for a refusal by the
+/// address rules (TT-4265) and for a device without a role on the gateway (TT-4248).
+fn address_refusal(
+    dialled: Dialled,
+    assigned_vpn_ip: Option<String>,
+) -> crate::connection_events::Addresses {
+    let mut addresses = crate::connection_events::Addresses::of_flow(
+        "",
+        Some(dialled),
+        None,
+        None,
+        assigned_vpn_ip,
+    );
+    addresses.internal_host = Some(dialled.gateway_address.to_string());
+    addresses.internal_port = Some(dialled.destination_port);
+    addresses
 }
 
 /// The signed message, once `signature` over the base64-decoded `signed_data` verifies with
@@ -4103,14 +4124,24 @@ mod tests {
             port: u16,
             dialled: Option<(&str, &str, u16)>,
         ) -> FlowAdmissionResponse {
+            self.admit_as(&self.admitting.device, port, dialled).await
+        }
+
+        /// As [`Self::admit`], for `device`, which the gateway may not entitle.
+        async fn admit_as(
+            &self,
+            device: &crypto::KeyPair,
+            port: u16,
+            dialled: Option<(&str, &str, u16)>,
+        ) -> FlowAdmissionResponse {
             let mut request = FlowAdmissionRequest {
                 flow_id: format!("flow-{port}"),
                 port,
                 assigned_vpn_ip: vpn_ip("10.20.14.37"),
                 ..admission_request(
                     "gw-1",
-                    &self.admitting.device.signing_key,
-                    &self.admitting.device.public_key_hex,
+                    &device.signing_key,
+                    &device.public_key_hex,
                     "session-nonce-1",
                 )
             };
@@ -4242,6 +4273,68 @@ mod tests {
         assert_eq!(response.decision, "refuse");
         assert_eq!(response.reason.as_deref(), Some("not_entitled"));
         assert_eq!(gateway.admitting.table.lock().unwrap().flow_count(), 0);
+    }
+
+    /// TT-4248 AC "Several addresses refused": a device without a role on an Internal addresses
+    /// gateway is reported once per internal address, transport and port it tries, each with its
+    /// own; a repeat only counts.
+    #[tokio::test]
+    async fn a_device_without_a_role_is_reported_per_address_it_tries() {
+        use crate::connection_events::{Kind, REASON_NOT_ENTITLED};
+        let gateway = AddressGateway::new(network_administration()).await;
+        let stranger = crypto::generate_keypair();
+        for (port, dialled) in [
+            (41110, ("tcp", "10.6.20.30", 22)),
+            (41111, ("tcp", "10.6.20.31", 443)),
+            (41112, ("udp", "10.6.20.31", 443)),
+            (41113, ("tcp", "10.6.20.30", 22)),
+        ] {
+            let response = gateway.admit_as(&stranger, port, Some(dialled)).await;
+            assert_eq!(response.reason.as_deref(), Some("not_entitled"));
+        }
+
+        let queued = gateway.admitting.queued();
+        assert_eq!(queued.len(), 3, "{queued:?}");
+        let reported: Vec<(String, String, u64)> = queued
+            .iter()
+            .map(|event| {
+                assert_eq!(event.kind, Kind::Denied);
+                let json = serde_json::to_value(event).unwrap();
+                assert_eq!(json["reason"], REASON_NOT_ENTITLED, "{json}");
+                assert_eq!(json["assigned_vpn_ip"], "10.20.14.37", "{json}");
+                assert_eq!(json["destination_port"], json["internal_port"], "{json}");
+                assert!(json.get("gateway_hostname").is_none(), "{json}");
+                assert!(json.get("internal_endpoints").is_none(), "{json}");
+                (
+                    json["internal_host"].as_str().unwrap().to_string(),
+                    json["transport"].as_str().unwrap().to_string(),
+                    json["internal_port"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                ("10.6.20.30".to_string(), "TCP".to_string(), 22),
+                ("10.6.20.31".to_string(), "TCP".to_string(), 443),
+                ("10.6.20.31".to_string(), "UDP".to_string(), 443),
+            ]
+        );
+    }
+
+    /// TT-4248: a device without a role whose node sends no dialled identity is reported as before,
+    /// once for the gateway, with no internal address.
+    #[tokio::test]
+    async fn a_device_without_a_role_and_no_dialled_address_is_reported_for_the_gateway() {
+        let gateway = AddressGateway::new(network_administration()).await;
+        let stranger = crypto::generate_keypair();
+        gateway.admit_as(&stranger, 41120, None).await;
+        gateway.admit_as(&stranger, 41121, None).await;
+
+        let queued = gateway.admitting.queued();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].addresses.internal_host, None);
+        assert_eq!(queued[0].addresses.transport, None);
     }
 
     /// TT-4265: a node that sends no dialled identity leaves nothing to decide on - refused.
