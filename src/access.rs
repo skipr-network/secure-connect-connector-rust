@@ -38,6 +38,9 @@ pub enum AccessDecision {
     /// on, so a heartbeat applied afterwards cannot change or remove them.
     NotEntitled {
         rules: Vec<PortRule>,
+        /// TT-4248: whether that bundle is an Internal addresses gateway's, whose refusal is
+        /// reported per address, transport and port dialled rather than with its port rules.
+        address_gateway: bool,
     },
     Refused(RefusalReason),
 }
@@ -195,6 +198,7 @@ fn decide_access_at(
         },
         None => AccessDecision::NotEntitled {
             rules: bundle.rules(),
+            address_gateway: bundle.address_rules.is_some(),
         },
     }
 }
@@ -612,7 +616,8 @@ mod tests {
         assert_eq!(
             decision,
             AccessDecision::NotEntitled {
-                rules: bundle("gw-1", vec![]).rules()
+                rules: bundle("gw-1", vec![]).rules(),
+                address_gateway: false,
             }
         );
     }

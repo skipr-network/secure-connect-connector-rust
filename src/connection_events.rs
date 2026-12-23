@@ -472,8 +472,9 @@ struct HeldDenial {
     reason: String,
     /// For `port_not_open` and `not_entitled`, the addresses of the window's first refusal, repeated
     /// on the follow-up. For `port_not_open` its transport and dialled port are part of the window's
-    /// key (§B.22 point 3); for `not_entitled` they are no part of it (TT-4234). Empty for every other
-    /// reason, and in a `not_entitled` window saved before TT-4234.
+    /// key (§B.22 point 3); for `not_entitled` they are no part of it (TT-4234), except on an Internal
+    /// addresses gateway, whose transport, internal address and port are (TT-4248). Empty for every
+    /// other reason, and in a `not_entitled` window saved before TT-4234.
     #[serde(default)]
     addresses: Addresses,
     /// The window's first row, already queued.
@@ -714,7 +715,9 @@ impl State {
     /// A device the gateway's entitlement list does not hold (§B.22 point 3), with the addresses of
     /// its refusal (TT-4234). One window per device, gateway and reason, whatever was addressed: a
     /// refused lookup and refused flows to one port or several stay one window, and the follow-up
-    /// repeats the first refusal's addresses. Returns as [`State::denied`].
+    /// repeats the first refusal's addresses. TT-4248: on an Internal addresses gateway, whose
+    /// refusal names the internal address dialled, one window per address, transport and port, as
+    /// for `port_not_open` and capped the same way. Returns as [`State::denied`].
     pub fn not_entitled(
         &mut self,
         gateway_id: &str,
@@ -744,18 +747,22 @@ impl State {
     ) -> bool {
         // One window per device, gateway and reason (TT-2250 "Collect repeated denials"), and for
         // `port_not_open` per dialled transport and port (TT-4064); the session is reported but does
-        // not split the window. A `not_entitled` refusal's addresses are no part of its key: what
-        // was dialled does not split it (TT-4234). A window already due closes first, so this
-        // refusal opens a new one and is queued at once.
+        // not split the window. A port rule's `not_entitled` refusal's addresses are no part of its
+        // key: what was dialled does not split it (TT-4234). A window already due closes first, so
+        // this refusal opens a new one and is queued at once.
         // TT-4265: an Internal addresses gateway's refusal carries the dialled internal address,
         // which splits its window too; a port rule's `port_not_open` carries none, so its windows
-        // are as before.
-        let by_port = reason == REASON_PORT_NOT_OPEN;
-        // TT-4265 review: like its connections, a device's `port_not_open` windows per internal address on one gateway
-        // are capped - past `MAX_ADDRESS_CONNECTIONS` open ones, a refusal to another address or port joins the
+        // are as before. TT-4248: so does that gateway's `not_entitled`, so each address, transport
+        // and port a device without a role tries is seen; a port rule's `not_entitled` names no
+        // internal address and stays one window per gateway (TT-4234).
+        let by_address = addresses.internal_host.is_some()
+            && (reason == REASON_PORT_NOT_OPEN || reason == REASON_NOT_ENTITLED);
+        let by_port = reason == REASON_PORT_NOT_OPEN || by_address;
+        // TT-4265 review: like its connections, a device's windows per internal address on one gateway are capped,
+        // for each reason - past `MAX_ADDRESS_CONNECTIONS` open ones, a refusal to another address or port joins the
         // device's one window for the whole gateway, which names none, so probing many addresses queues a bounded
         // number of reports.
-        if by_port && addresses.internal_host.is_some() {
+        if by_address {
             let same = |h: &HeldDenial| {
                 h.gateway_id == gateway_id
                     && h.device_public_key == device_public_key
@@ -784,10 +791,15 @@ impl State {
             h.gateway_id == gateway_id
                 && h.device_public_key == device_public_key
                 && h.reason == reason
-                && (!by_port
-                    || (h.addresses.transport == addresses.transport
+                && if by_port {
+                    h.addresses.transport == addresses.transport
                         && h.addresses.destination_port == addresses.destination_port
-                        && h.addresses.internal_host == addresses.internal_host))
+                        && h.addresses.internal_host == addresses.internal_host
+                } else {
+                    // TT-4248 review: a refusal that names no internal address - a DNS admission, a
+                    // node that sends no dialled identity - never counts in a window of one address.
+                    h.addresses.internal_host.is_none()
+                }
         };
         if let Some(index) = self.held.iter().position(in_window)
             && window_due(self.held[index].first_at, self.held[index].last_at, now_ms)
@@ -3858,5 +3870,94 @@ mod tests {
         // An address with a window of its own keeps it; another device has its own windows.
         assert!(!state.port_not_open("gw-1", "dev-A", Some("d1"), refused(0), T0 + 500));
         assert!(state.port_not_open("gw-1", "dev-B", Some("d1"), refused(500), T0 + 500));
+    }
+
+    /// TT-4248: the follow-up of a per-address `not_entitled` window repeats its address, transport
+    /// and port, with the count of its refusals.
+    #[test]
+    fn a_per_address_not_entitled_follow_up_repeats_its_address() {
+        let refused = |host: &str| Addresses {
+            transport: Some("TCP".to_string()),
+            destination_port: Some(22),
+            internal_host: Some(host.to_string()),
+            internal_port: Some(22),
+            assigned_vpn_ip: Some("10.20.14.37".to_string()),
+            ..Addresses::default()
+        };
+        let mut state = State::default();
+        state.not_entitled("gw-1", "dev-A", Some("d1"), refused("10.6.20.30"), T0);
+        state.not_entitled("gw-1", "dev-A", Some("d1"), refused("10.6.20.31"), T0 + 1);
+        state.not_entitled("gw-1", "dev-A", Some("d1"), refused("10.6.20.30"), T0 + 2);
+        state.not_entitled("gw-1", "dev-A", Some("d1"), refused("10.6.20.30"), T0 + 3);
+        state.close_due_windows(T0 + 3 + DENIAL_QUIET_MS);
+
+        let queued = state.queued();
+        assert_eq!(queued.len(), 3, "{queued:?}");
+        let follow_up = &queued[2];
+        assert_eq!(follow_up.repeat_of.as_ref(), Some(&queued[0].report_id));
+        assert_eq!(follow_up.count, Some(2));
+        assert_eq!(follow_up.addresses, refused("10.6.20.30"));
+    }
+
+    /// TT-4248: an Internal addresses gateway's `not_entitled` refusals have a window per internal
+    /// address, transport and port, capped like `port_not_open`'s and counted apart from them; a
+    /// port rule's `not_entitled` stays one window for the gateway (TT-4234).
+    #[test]
+    fn a_devices_not_entitled_windows_on_an_address_gateway_are_per_address_and_capped() {
+        let refused = |i: usize, transport: &str| Addresses {
+            transport: Some(transport.to_string()),
+            destination_port: Some(22),
+            internal_host: Some(format!("10.6.{}.{}", i / 250, i % 250)),
+            internal_port: Some(22),
+            ..Addresses::default()
+        };
+        let mut state = State::default();
+        assert!(state.not_entitled("gw-1", "dev-A", Some("d1"), refused(0, "TCP"), T0));
+        assert!(state.not_entitled("gw-1", "dev-A", Some("d1"), refused(0, "UDP"), T0 + 1));
+        assert!(!state.not_entitled("gw-1", "dev-A", Some("d1"), refused(0, "TCP"), T0 + 2));
+        // `port_not_open` windows of the same address are their own.
+        assert!(state.port_not_open("gw-1", "dev-A", Some("d1"), refused(0, "TCP"), T0 + 3));
+
+        let mut queued = 2;
+        for i in 1..MAX_ADDRESS_CONNECTIONS + 50 {
+            if state.not_entitled(
+                "gw-1",
+                "dev-A",
+                Some("d1"),
+                refused(i, "TCP"),
+                T0 + 10 + i as i64,
+            ) {
+                queued += 1;
+            }
+        }
+        assert_eq!(queued, MAX_ADDRESS_CONNECTIONS + 1);
+        let gateway_wide: Vec<&ConnectionEvent> = state
+            .queued()
+            .iter()
+            .filter(|e| e.reason.as_deref() == Some(REASON_NOT_ENTITLED))
+            .filter(|e| e.addresses.internal_host.is_none())
+            .collect();
+        assert_eq!(gateway_wide.len(), 1);
+        assert_eq!(gateway_wide[0].addresses.transport, None);
+
+        // A refusal that names no address is not counted in a window of one address.
+        let mut mixed = State::default();
+        assert!(mixed.not_entitled("gw-1", "dev-A", Some("d1"), refused(0, "TCP"), T0));
+        let unaddressed = Addresses {
+            gateway_hostname: Some("10.99.0.7".to_string()),
+            destination_port: Some(22),
+            ..Addresses::default()
+        };
+        assert!(mixed.not_entitled("gw-1", "dev-A", Some("d1"), unaddressed.clone(), T0 + 1));
+        assert!(!mixed.not_entitled("gw-1", "dev-A", Some("d1"), unaddressed, T0 + 2));
+
+        let mut port_rules = State::default();
+        let addressed = |port| Addresses {
+            gateway_hostname: Some("crm.acme.internal".to_string()),
+            destination_port: Some(port),
+            ..Addresses::default()
+        };
+        assert!(port_rules.not_entitled("gw-1", "dev-A", None, addressed(443), T0));
+        assert!(!port_rules.not_entitled("gw-1", "dev-A", None, addressed(8080), T0 + 1));
     }
 }
